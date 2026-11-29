@@ -14,6 +14,12 @@
   curl -fsSL https://raw.githubusercontent.com/Kaolennoodle/utilities/main/scripts/ssh-manager.sh | sudo bash
   ```
 
+- **[swap-manager.sh](#swap-managersh)**：查看 Linux 本机 swap 状态，管理 swap 文件的容量、启停和开机自动启用。
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/Kaolennoodle/utilities/main/scripts/swap-manager.sh | sudo bash
+  ```
+
 ---
 
 ## nodectl.sh
@@ -94,6 +100,32 @@
 - `AllowUsers`/`DenyUsers`、云防火墙等其他限制不在脚本管理范围内。
 
 已通过 Bash 语法检查和 ShellCheck；未在服务器上实际运行验证。
+
+## swap-manager.sh
+
+[scripts/swap-manager.sh](scripts/swap-manager.sh) 支持 Linux，依赖 Bash、GNU coreutils 和 util-linux。脚本显示本机所有活动 swap 的容量、用量及优先级，受管文件固定为 `/var/lib/swap-manager/swapfile`。普通用户可查看状态，管理操作需要 root。创建文件支持 ext2/ext3/ext4、XFS 和 Btrfs。Btrfs 需要 Linux 5.0 或更新内核、`btrfs-progs` 6.1 或更新版本，以及满足 swap 文件要求的卷。参见 [Btrfs swap 文件文档](https://btrfs.readthedocs.io/en/stable/Swapfile.html)。
+
+直接运行 `sudo bash swap-manager.sh` 可打开交互菜单，`bash swap-manager.sh --help` 可查看命令帮助。管道运行时，菜单从当前终端读取输入。无终端环境可直接用子命令，例如：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Kaolennoodle/utilities/main/scripts/swap-manager.sh | bash -s -- status
+```
+
+以下示例从已下载的脚本运行，文件容量以 MiB 为单位。
+
+| 命令 | 用途 |
+| --- | --- |
+| `bash swap-manager.sh status` | 查看本机活动 swap、受管文件状态和开机设置 |
+| `sudo bash swap-manager.sh create 2048` | 创建 2048 MiB 的文件并立即启用 |
+| `sudo bash swap-manager.sh resize 4096` | 调整到 4096 MiB，保留原来的启用状态与开机设置 |
+| `sudo bash swap-manager.sh enable` | 立即启用受管文件 |
+| `sudo bash swap-manager.sh disable` | 立即停用受管文件 |
+| `sudo bash swap-manager.sh autostart on` | 写入开机启用配置 |
+| `sudo bash swap-manager.sh autostart off` | 移除开机启用配置 |
+| `sudo bash swap-manager.sh delete` | 停用并删除受管文件，移除相应的开机配置 |
+
+- 首次创建后可通过菜单或 `autostart on` 配置开机启用。开机设置通过 `/etc/fstab` 管理，与 `enable`、`disable` 控制的本次运行状态相互独立。修改前会将原文件备份为 `/etc/fstab.swap-manager.bak.*`。如果同一路径在 `fstab` 中存在手动配置或重复条目，需先处理冲突才能由脚本修改开机配置或删除文件。
+- 调整容量时，会先用可用磁盘空间准备完整的新文件，因此需要同时容纳新旧两个文件。停用活动 swap 需要将其中的数据迁回内存或其他 swap。调整、停用和删除默认要求确认，非交互运行时可显式追加 `--yes`（如 `sudo bash swap-manager.sh resize 4096 --yes`）。
 
 ---
 
