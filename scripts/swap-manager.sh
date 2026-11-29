@@ -78,10 +78,71 @@ boot_label() {
   esac
 }
 
+show_usage_bars() {
+  local indent=${1:-} color=0 meminfo=$PROC_MEMINFO disk_path=$STATE_DIR disk_info
+  if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} ]]; then color=1; fi
+  [[ -r $meminfo ]] || meminfo=/dev/null
+  if [[ ! -d $disk_path || -L $disk_path ]]; then disk_path=${STATE_DIR%/*}; fi
+  disk_info=$(LC_ALL=C df -k --output=used,size,avail -- "$disk_path" 2>/dev/null) || disk_info=''
+  disk_info=${disk_info#*$'\n'}
+  disk_info=${disk_info%%$'\n'*}
+
+  LC_ALL=C awk -v indent="$indent" -v color="$color" -v disk_info="$disk_info" '
+    function capacity(kib, units, unit) {
+      split("KiB MiB GiB TiB PiB EiB", units, " ")
+      for (unit = 1; kib >= 1024 && unit < 6; unit++) kib /= 1024
+      return sprintf(unit == 1 ? "%.0f %s" : "%.1f %s", kib, units[unit])
+    }
+    function bar(label, used, total, extra, percent, filled, start, end) {
+      if (used < 0) used = 0
+      if (used > total) used = total
+      percent = total > 0 ? int(100 * used / total) : 0
+      filled = int(16 * percent / 100)
+      if (used > 0 && filled == 0) filled = 1
+      if (color && filled) {
+        start = percent >= 90 ? "\033[31m" : (percent >= 75 ? "\033[33m" : "\033[32m")
+        end = "\033[0m"
+      }
+      printf "%s%s [%s%s%s%s] %3d%%  %s / %s%s\n", indent, label,
+        start, substr("||||||||||||||||", 1, filled), end, substr("................", 1, 16 - filled),
+        percent, capacity(used), capacity(total), extra
+    }
+    function unavailable(label) { printf "%s%s  用量不可用\n", indent, label }
+
+    $2 !~ /^[0-9]+$/ { next }
+    $1 == "MemTotal:"     { mem_total = $2 }
+    $1 == "MemAvailable:" { mem_available = $2 }
+    $1 == "MemFree:"      { mem_free = $2 }
+    $1 == "Buffers:"      { buffers = $2 }
+    $1 == "Cached:"       { cached = $2 }
+    $1 == "SReclaimable:" { reclaimable = $2 }
+    $1 == "Shmem:"        { shared = $2 }
+    $1 == "SwapTotal:"    { swap_total = $2 }
+    $1 == "SwapFree:"     { swap_free = $2 }
+
+    END {
+      if (mem_available == "" && mem_free != "") {
+        mem_available = mem_free + buffers + cached + reclaimable - shared
+      }
+      if (mem_total > 0 && mem_available != "") bar("内存", mem_total - mem_available, mem_total, "")
+      else unavailable("内存")
+
+      if (swap_total != "" && swap_free != "") bar("Swap", swap_total - swap_free, swap_total, "")
+      else unavailable("Swap")
+
+      split(disk_info, disk)
+      if (disk[1] ~ /^[0-9]+$/ && disk[2] ~ /^[0-9]+$/ && disk[2] > 0 && disk[3] ~ /^-?[0-9]+$/) {
+        bar("磁盘", disk[1], disk[2], "  可用 " capacity(disk[3] > 0 ? disk[3] : 0))
+      } else unavailable("磁盘")
+    }
+  ' "$meminfo"
+}
+
 show_status() {
   load_state || return 1
   printf '受管文件: %s\n状态: %s\n开机自动启用: %s\n\n' "$SWAP_FILE" "$(file_label)" "$(boot_label)"
-  printf '本机活动 swap（容量和用量单位为 KiB）\n'
+  show_usage_bars
+  printf '\n本机活动 swap（容量和用量单位为 KiB）\n'
   awk '{ print } END { if (NR == 1) print "（无）" }' "$PROC_SWAPS" || err "无法读取 $PROC_SWAPS"
 }
 
@@ -346,6 +407,7 @@ menu_render() {
   printf '==============================================\n   Swap 管理工具 v%s\n' "$SCRIPT_VERSION"
   printf '   状态: %s● %s\033[0m   开机自动启用: %s\n' "$color" "$(file_label)" "$(boot_label)"
   if [[ $FILE_STATE == ready || -n $ACTIVE_KIB ]]; then printf '   路径: %s\n' "$SWAP_FILE"; fi
+  show_usage_bars '   '
   if ! is_root; then printf '   \033[33m使用 sudo 运行可管理 swap 文件\033[0m\n'; fi
   printf '==============================================\n'
   for i in "${!MENU_KIND[@]}"; do
@@ -392,7 +454,7 @@ Swap 管理工具（Linux）
 
 用法：bash swap-manager.sh [命令]
   menu                  打开交互菜单（默认）
-  status                查看本机活动 swap 和受管文件状态
+  status                查看资源用量和本机 swap 状态
   create <MiB>          创建并立即启用 swap 文件
   resize <MiB> [--yes]  调整文件大小，保留当前的启用和开机设置
   enable                立即启用受管 swap 文件
@@ -408,9 +470,10 @@ EOF
 
 main() {
   local action=${1:-menu} value ASSUME_YES=0
-  SCRIPT_VERSION=1.0.0
+  SCRIPT_VERSION=1.1.0
   STATE_DIR=/var/lib/swap-manager
   SWAP_FILE=$STATE_DIR/swapfile
+  PROC_MEMINFO=/proc/meminfo
   PROC_SWAPS=/proc/swaps
   FSTAB=/etc/fstab
   FSTAB_ENTRY="$SWAP_FILE none swap defaults,nofail 0 0 # swap-manager"

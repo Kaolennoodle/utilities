@@ -115,7 +115,7 @@ curl -fsSL https://raw.githubusercontent.com/Kaolennoodle/utilities/main/scripts
 
 | 命令 | 用途 |
 | --- | --- |
-| `bash swap-manager.sh status` | 查看本机活动 swap、受管文件状态和开机设置 |
+| `bash swap-manager.sh status` | 查看资源用量、本机活动 swap、受管文件状态和开机设置 |
 | `sudo bash swap-manager.sh create 2048` | 创建 2048 MiB 的文件并立即启用 |
 | `sudo bash swap-manager.sh resize 4096` | 调整到 4096 MiB，保留原来的启用状态与开机设置 |
 | `sudo bash swap-manager.sh enable` | 立即启用受管文件 |
@@ -124,6 +124,7 @@ curl -fsSL https://raw.githubusercontent.com/Kaolennoodle/utilities/main/scripts
 | `sudo bash swap-manager.sh autostart off` | 移除开机启用配置 |
 | `sudo bash swap-manager.sh delete` | 停用并删除受管文件，移除相应的开机配置 |
 
+- 主菜单每次重绘时刷新用量条，直接按回车也可刷新。`status` 显示同样的用量条，包含内存已用量、本机 swap 总用量，以及受管 swap 文件所在文件系统的磁盘用量和可用空间。脚本尚未创建管理目录时，磁盘条对应 `/var/lib` 所在的文件系统。
 - 首次创建后可通过菜单或 `autostart on` 配置开机启用。开机设置通过 `/etc/fstab` 管理，与 `enable`、`disable` 控制的本次运行状态相互独立。修改前会将原文件备份为 `/etc/fstab.swap-manager.bak.*`。如果同一路径在 `fstab` 中存在手动配置或重复条目，需先处理冲突才能由脚本修改开机配置或删除文件。
 - 调整容量时，会先用可用磁盘空间准备完整的新文件，因此需要同时容纳新旧两个文件。停用活动 swap 需要将其中的数据迁回内存或其他 swap。调整、停用和删除默认要求确认，非交互运行时可显式追加 `--yes`（如 `sudo bash swap-manager.sh resize 4096 --yes`）。
 
