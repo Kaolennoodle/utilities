@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #
-# nodectl.sh - Hysteria2, VLESS-REALITY & SS-2022 Landing node manager
+# nodectl.sh - Hysteria2, VLESS-REALITY, Cloudflare XHTTP & SS-2022 node manager
 #
 # Target    : Ubuntu 26.04 LTS, run as root
 # Cores     : official Hysteria2 core (UDP/QUIC + built-in ACME & HTTPS proxy)
 #             official sing-box core  (VLESS + XTLS-Vision + REALITY, Shadowsocks-2022)
+#             official Xray core      (Cloudflare VLESS + XHTTP over HTTP/2)
 # Features  : single or dual protocol deployment, shared port 443 (UDP HY2 + TCP VLESS)
 #             with zero-Nginx loopback masquerade reuse, Shadowsocks-2022 landing server
 #             mode & unified relay outbound chaining, automatic migration from hy2.sh,
@@ -17,11 +18,12 @@
 #   bash nodectl.sh install hy2     --domain hy.example.com --masq https://www.example.com --yes
 #   bash nodectl.sh install vless   --sni www.apple.com --yes
 #   bash nodectl.sh install landing [--port 38492] [--yes]
+#   bash nodectl.sh install cdn --cdn-domain cdn.example.com --cdn-cert origin.pem --cdn-key origin.key --yes
 #   nodectl outbound [set --ss-link ss://... | clear | status]
 #   nodectl link | status | update | self-update | changelog | bbr [on|off|status] | uninstall
 #
 
-SCRIPT_VERSION="2.1.0"
+SCRIPT_VERSION="2.2.0"
 # Oldest installation version (including legacy hy2.sh) this script can adopt in place.
 MIN_UPGRADE_VERSION="1.3.1"
 SCRIPT_URL="https://raw.githubusercontent.com/Kaolennoodle/utilities/main/scripts/nodectl.sh"
@@ -35,6 +37,7 @@ LEGACY_HY2_SHORTCUT=/usr/local/bin/hy2
 STATE_DIR=/etc/nodectl
 STATE_FILE=$STATE_DIR/state.env
 BACKUP_DIR=$STATE_DIR/backup
+LOCK_FILE=/run/nodectl.lock
 
 # Hysteria2 paths
 HY_BIN=/usr/local/bin/hysteria
@@ -58,6 +61,17 @@ SB_APT_KEY=/etc/apt/keyrings/sagernet.asc
 SB_APT_SRC=/etc/apt/sources.list.d/sagernet.sources
 SB_GPG_URL=https://sing-box.app/gpg.key
 SB_INSTALLER_URL=https://sing-box.app/install.sh
+
+# Dedicated Xray service for Cloudflare CDN
+CDN_DIR=/etc/nodectl-cdn
+CDN_CONF=$CDN_DIR/config.json
+CDN_CERT=$CDN_DIR/origin.pem
+CDN_KEY=$CDN_DIR/origin.key
+CDN_BIN=/usr/local/lib/nodectl/xray
+CDN_SERVICE=nodectl-cdn.service
+CDN_UNIT=/etc/systemd/system/$CDN_SERVICE
+CDN_USER=nodectl-cdn
+XRAY_RELEASES=https://api.github.com/repos/XTLS/Xray-core/releases/latest
 
 # Kernel TCP BBR paths
 BBR_FILE=/etc/sysctl.d/99-nodectl-bbr.conf
@@ -91,10 +105,13 @@ OUT_ENABLED="no"
 OUT_SERVER="" OUT_PORT=0 OUT_METHOD="2022-blake3-aes-128-gcm" OUT_PASSWORD="" OUT_NAME=""
 HY_SOCKS_PORT=18080
 
+# Persisted state: Cloudflare VLESS + XHTTP inbound
+CDN_ENABLED=no CDN_DOMAIN="" CDN_PORT=8443 CDN_UUID="" CDN_PATH="" CDN_EGRESS=direct
+
 # Runtime / CLI variables
 INSTALLED_VERSION="" REMOTE_VERSION=""
 MIGRATED_FROM="" UPGRADED_NOTICE_SHOWN=0
-CMD=menu TARGET="" BBR_ACTION=status OUT_ACTION=status
+CMD=menu TARGET="" BBR_ACTION=status OUT_ACTION=status CDN_ACTION=status
 _DEFAULT_LANG=${NODECTL_LANG:-${HY2_LANG:-en}}
 _DEFAULT_LANG_SET=""
 [[ -n ${NODECTL_LANG:-}${HY2_LANG:-} ]] && _DEFAULT_LANG_SET=1
@@ -106,6 +123,8 @@ OPT_NAME="" OPT_HY_NAME="" OPT_VL_NAME="" OPT_SS_NAME=""
 OPT_UP="" OPT_DOWN="" OPT_BW_MODE=""
 OPT_SNI="" OPT_VL_MASQ="" OPT_UUID="" OPT_FP="" OPT_ADDR=""
 OPT_SS_LINK=""
+OPT_CDN_DOMAIN="" OPT_CDN_PORT="" OPT_CDN_CERT="" OPT_CDN_KEY="" OPT_CDN_EGRESS=""
+CDN_CERT_SOURCE="" CDN_KEY_SOURCE=""
 PARSED_SS_HOST="" PARSED_SS_PORT="" PARSED_SS_METHOD="" PARSED_SS_PASS="" PARSED_SS_NAME=""
 
 PUB_IP4="" PUB_IP6="" IPS_DETECTED="" LAST_BACKUP_TS=""
@@ -472,7 +491,48 @@ M_EN=(
   [ml_sb]="sing-box live logs"
   [ss_conflict_out]="This server currently forwards outbound traffic to a remote landing server. Disable outbound relay first before enabling local landing server mode."
   [out_conflict_ss]="This server is currently running as an SS-2022 landing server. Remove landing server mode first before setting a remote landing relay."
-  [out_need_proto]="Install Hysteria2 or VLESS first before configuring outbound relay."
+  [out_need_proto]="Install a Hysteria2, REALITY, or CDN node before configuring outbound relay."
+  [lock_busy]="Another nodectl operation is running. Try again when it finishes."
+  [cdn_label]="Cloudflare CDN"
+  [cdn_install]="Install Cloudflare CDN (VLESS + XHTTP)"
+  [cdn_manage]="Manage Cloudflare CDN"
+  [cdn_reinstall]="Reconfigure CDN domain, port or certificate"
+  [cdn_update]="Update CDN Xray core"
+  [cdn_uninstall]="Uninstall CDN node"
+  [cdn_remove_ask]="Remove the CDN service and its local configuration?"
+  [cdn_removed]="CDN node removed. Remove its Cloudflare DNS record and Origin Rule if no longer needed."
+  [cdn_missing]="The CDN node is not installed."
+  [cdn_domain]="Cloudflare proxied hostname"
+  [cdn_port]="Origin TCP port (client connects on 443)"
+  [cdn_bad_port]="Enter TCP 443 or a port from 1024 to 65535."
+  [cdn_conflict]="TCP %s is in use or reserved by %s."
+  [cdn_try_port]="Choose another origin port. Available example: %s. Update the Cloudflare Origin Rule to match."
+  [cdn_no_port]="Choose a different unused origin TCP port and update the Cloudflare Origin Rule."
+  [cdn_dupe_domain]="Choose a CDN hostname distinct from the Hysteria2 domain and REALITY endpoint."
+  [cdn_cert]="Origin certificate PEM path (Cloudflare Origin CA or public CA)"
+  [cdn_key]="Origin private key PEM path"
+  [cdn_cert_invalid]="The certificate and unencrypted private key must be readable, match each other, and cover %s with a currently valid certificate."
+  [cdn_guide]="In Cloudflare, proxy %s, use Full (strict) and HTTP/2 to Origin, and map this hostname to origin TCP %s with an Origin Rule."
+  [cdn_ready]="CDN origin is listening. Run 'nodectl cdn check' after setting up Cloudflare."
+  [cdn_fetching]="Downloading and verifying the official Xray release ..."
+  [cdn_core_failed]="Failed to download, verify or run the official Xray core."
+  [cdn_unsupported_arch]="No managed Xray build for this architecture. Supported: amd64, arm64."
+  [cdn_check_config]="Xray configuration validation failed."
+  [cdn_start_failed]="Xray failed to listen on TCP %s. Check the service journal."
+  [cdn_rollback_failed]="Rollback could not fully restore the previous configuration. Check the service journal."
+  [cdn_logs]="CDN (Xray) live logs"
+  [cdn_endpoint]="Client endpoint"
+  [cdn_origin]="Origin listener"
+  [cdn_test]="Test CDN connection and show exit IP"
+  [cdn_test_failed]="End-to-end test failed. Check Cloudflare DNS, Origin Rule, Full (strict), HTTP/2 and the selected outbound."
+  [cdn_test_ok]="Cloudflare connection verified. Exit IP: %s"
+  [cdn_egress_direct]="CDN egress: local server"
+  [cdn_egress_shared]="CDN egress: shared SS-2022 (%s)"
+  [cdn_use_direct]="Use local egress for CDN"
+  [cdn_use_shared]="Use the configured SS-2022 relay for CDN"
+  [cdn_shared_required]="Configure a remote landing first with 'nodectl outbound set'."
+  [cdn_clear_ask]="Clearing the remote landing will switch affected nodes, including CDN, to local egress. Continue?"
+  [cdn_out_changed]="The CDN node will use the updated SS-2022 landing."
   [out_set_title]="Configure remote SS-2022 landing server"
   [out_input_mode1]="Paste ss:// link exported by landing server (recommended)"
   [out_input_mode2]="Enter server, port and key manually"
@@ -857,7 +917,48 @@ M_ZH=(
   [ml_sb]="sing-box 实时日志"
   [ss_conflict_out]="本机当前已开启「转发至远端落地机」，请先关闭远端落地转发后再将本机设为落地机。"
   [out_conflict_ss]="本机当前已启用「SS-2022 落地服务端」，如需将本机改为转发至其他落地机，请先卸载本机落地服务。"
-  [out_need_proto]="请先安装 Hysteria2 或 VLESS 节点，再配置出站落地转发。"
+  [out_need_proto]="请先安装 Hysteria2、REALITY 或 CDN 节点，再配置远端落地。"
+  [lock_busy]="另一个 nodectl 操作正在运行，请在操作完成后重试。"
+  [cdn_label]="Cloudflare CDN"
+  [cdn_install]="安装 Cloudflare CDN（VLESS + XHTTP）"
+  [cdn_manage]="管理 Cloudflare CDN"
+  [cdn_reinstall]="重新配置 CDN 域名、端口或证书"
+  [cdn_update]="更新 CDN 的 Xray 内核"
+  [cdn_uninstall]="卸载 CDN 节点"
+  [cdn_remove_ask]="是否移除 CDN 服务及其本机配置？"
+  [cdn_removed]="已移除 CDN 节点。如不再使用，请在 Cloudflare 删除对应的 DNS 记录和回源规则。"
+  [cdn_missing]="尚未安装 CDN 节点。"
+  [cdn_domain]="开启 Cloudflare 代理的域名"
+  [cdn_port]="源站 TCP 端口（客户端使用 443）"
+  [cdn_bad_port]="请输入 TCP 443 或 1024 到 65535 之间的端口。"
+  [cdn_conflict]="TCP %s 已被 %s 占用或预留。"
+  [cdn_try_port]="请改用其他回源端口，例如空闲端口 %s，并同步修改 Cloudflare 回源规则。"
+  [cdn_no_port]="请另选一个空闲的回源 TCP 端口，并同步修改 Cloudflare 回源规则。"
+  [cdn_dupe_domain]="请使用与 Hysteria2 域名和 REALITY 连接地址不同的 CDN 域名。"
+  [cdn_cert]="回源证书 PEM 路径（Cloudflare Origin CA 或公共 CA）"
+  [cdn_key]="回源私钥 PEM 路径"
+  [cdn_cert_invalid]="证书与未加密私钥必须可读且相互匹配，证书必须在有效期内并覆盖 %s。"
+  [cdn_guide]="请在 Cloudflare 为 %s 开启代理，启用 Full (strict) 和 HTTP/2 回源，再用 Origin Rule 将该域名转发到源站 TCP %s。"
+  [cdn_ready]="CDN 源站已监听。完成 Cloudflare 配置后，运行 nodectl cdn check 验证链路。"
+  [cdn_fetching]="正在下载并校验官方 Xray 内核……"
+  [cdn_core_failed]="无法下载、校验或运行官方 Xray 内核。"
+  [cdn_unsupported_arch]="当前架构无脚本管理的 Xray 安装包。支持 amd64 和 arm64。"
+  [cdn_check_config]="Xray 配置校验失败。"
+  [cdn_start_failed]="Xray 未能监听 TCP %s，请查看服务日志。"
+  [cdn_rollback_failed]="回滚未能完全恢复原配置，请查看服务日志。"
+  [cdn_logs]="CDN（Xray）实时日志"
+  [cdn_endpoint]="客户端入口"
+  [cdn_origin]="源站监听"
+  [cdn_test]="检查 CDN 连通性并查看出口 IP"
+  [cdn_test_failed]="端到端检查失败。请检查 Cloudflare DNS、回源规则、Full (strict)、HTTP/2 和当前出站。"
+  [cdn_test_ok]="已通过 Cloudflare 连通性验证，出口 IP 为 %s。"
+  [cdn_egress_direct]="CDN 出站使用本机"
+  [cdn_egress_shared]="CDN 出站使用共享 SS-2022（%s）"
+  [cdn_use_direct]="CDN 改用本机出口"
+  [cdn_use_shared]="CDN 使用已配置的远端 SS-2022"
+  [cdn_shared_required]="请先用 nodectl outbound set 配置远端落地机。"
+  [cdn_clear_ask]="清除远端落地将让相关节点（含 CDN）改用本机出口，是否继续？"
+  [cdn_out_changed]="CDN 节点将使用更新后的 SS-2022 落地机。"
   [out_set_title]="配置远端 Shadowsocks-2022 落地机"
   [out_input_mode1]="直接粘贴落地机生成的 ss:// 链接（推荐）"
   [out_input_mode2]="手动输入落地机地址、端口与密钥"
@@ -928,6 +1029,16 @@ confirm() {
   [[ $a == [yY]* ]]
 }
 
+lock_state() {
+  exec {STATE_LOCK_FD}>"$LOCK_FILE" || return 1
+  if flock -n "$STATE_LOCK_FD"; then return 0; fi
+  unlock_state
+  err "$(t lock_busy)"
+  return 1
+}
+
+unlock_state() { exec {STATE_LOCK_FD}>&-; }
+
 choose_language() {
   echo "Select language / 选择语言:"
   echo "  1) English (default)"
@@ -951,6 +1062,8 @@ show_changelog() {
       fi
       echo
     fi
+    echo "  v2.2.0 新增 Cloudflare CDN 节点：独立 Xray 运行 VLESS + XHTTP（HTTP/2），支持复用远端 SS-2022 出站。"
+    echo
     echo "  v2.1.0 更新内容："
     echo "  1. 新增落地机模式：支持将服务器一键设置为 Shadowsocks-2022 (2022-blake3-aes-128-gcm) 落地机并导出 ss:// 链接"
     echo "  2. 新增统一出站转发：线路机支持粘贴落地机 ss:// 链接一键接管全局出站（Hysteria2 与 VLESS 共享同一落地出口，域名远端解析零泄漏）"
@@ -971,6 +1084,8 @@ show_changelog() {
       fi
       echo
     fi
+    echo "  v2.2.0 adds a Cloudflare CDN node with VLESS + XHTTP over HTTP/2 and optional shared SS-2022 egress."
+    echo
     echo "  v2.1.0 Highlights:"
     echo "  1. Landing Node Mode: deploy Shadowsocks-2022 (2022-blake3-aes-128-gcm) landing servers with standard ss:// links"
     echo "  2. Unified Outbound Chaining: paste a landing ss:// link on a relay server to route both Hysteria2 & VLESS traffic through the landing IP without DNS leaks"
@@ -1219,6 +1334,7 @@ sb_bin() {
 
 hy_core_present() { [[ -x $HY_BIN && -f $HY_CONF ]]; }
 sb_core_present() { [[ -n $(sb_bin) && -f $SB_CONF ]]; }
+cdn_core_present() { [[ -x $CDN_BIN && -f $CDN_CONF && -f $CDN_UNIT ]]; }
 
 sb_needed() {
   [[ $VL_ENABLED == yes || $SS_ENABLED == yes || ($OUT_ENABLED == yes && $HY_ENABLED == yes) ]]
@@ -1227,7 +1343,8 @@ sb_needed() {
 hy_installed() { [[ $HY_ENABLED == yes ]] && hy_core_present; }
 vl_installed() { [[ $VL_ENABLED == yes ]] && sb_core_present; }
 ss_installed() { [[ $SS_ENABLED == yes ]] && sb_core_present; }
-any_installed() { hy_installed || vl_installed || ss_installed; }
+cdn_installed() { [[ $CDN_ENABLED == yes ]] && cdn_core_present; }
+any_installed() { hy_installed || vl_installed || ss_installed || cdn_installed; }
 
 hy_version() { "$HY_BIN" version 2>/dev/null | awk -F'[:[:space:]]+' '/^Version/{print $2; exit}'; }
 sb_version() {
@@ -1345,10 +1462,12 @@ out_hub_label() {
 # State persistence & migration from hy2.sh
 # ---------------------------------------------------------------------------
 save_state() {
-  mkdir -p "$STATE_DIR"
-  chmod 700 "$STATE_DIR"
+  mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || return 1
   (
     umask 077
+    local tmp
+    tmp=$(mktemp "$STATE_DIR/.state.XXXXXX") || return 1
+    trap 'rm -f "$tmp"' EXIT
     {
       printf 'INSTALLED_VERSION=%q\n' "$SCRIPT_VERSION"
       printf 'HY_ENABLED=%q\n' "$HY_ENABLED"
@@ -1389,9 +1508,14 @@ save_state() {
       printf 'OUT_PASSWORD=%q\n' "$OUT_PASSWORD"
       printf 'OUT_NAME=%q\n' "$OUT_NAME"
       printf 'HY_SOCKS_PORT=%q\n' "$HY_SOCKS_PORT"
-    } >"$STATE_FILE"
+      printf 'CDN_ENABLED=%q\n' "$CDN_ENABLED"
+      printf 'CDN_DOMAIN=%q\n' "$CDN_DOMAIN"
+      printf 'CDN_PORT=%q\n' "$CDN_PORT"
+      printf 'CDN_UUID=%q\n' "$CDN_UUID"
+      printf 'CDN_PATH=%q\n' "$CDN_PATH"
+      printf 'CDN_EGRESS=%q\n' "$CDN_EGRESS"
+    } >"$tmp" && mv -f "$tmp" "$STATE_FILE"
   )
-  chmod 600 "$STATE_FILE"
 }
 
 normalize_loaded_state() {
@@ -1414,6 +1538,9 @@ normalize_loaded_state() {
   [[ $SS_ADDR_MODE == auto || $SS_ADDR_MODE == ip4 || $SS_ADDR_MODE == ip6 || $SS_ADDR_MODE == custom ]] || SS_ADDR_MODE=auto
   [[ $OUT_ENABLED == yes ]] || OUT_ENABLED=no
   ss_key_bytes "${OUT_METHOD:-}" >/dev/null 2>&1 || OUT_METHOD="2022-blake3-aes-128-gcm"
+  [[ $CDN_ENABLED == yes ]] || CDN_ENABLED=no
+  [[ $CDN_PORT =~ ^[1-9][0-9]{0,4}$ ]] && valid_ss_port "$CDN_PORT" || CDN_PORT=8443
+  [[ $CDN_EGRESS == shared && $OUT_ENABLED == yes ]] || CDN_EGRESS=direct
 }
 
 load_legacy_hy2_vars() {
@@ -1441,6 +1568,7 @@ load_state() {
   INSTALLED_VERSION=""
   HY_ENABLED="no" VL_ENABLED="no" SS_ENABLED="no" OUT_ENABLED="no"
   HY_PORT=443 HY_LOCAL_PORT=18443 VL_PORT=443 SS_PORT=0 OUT_PORT=0 HY_SOCKS_PORT=18080
+  CDN_ENABLED=no CDN_DOMAIN="" CDN_PORT=8443 CDN_UUID="" CDN_PATH="" CDN_EGRESS=direct
   if [[ -f $STATE_FILE ]]; then
     # shellcheck disable=SC1090
     . "$STATE_FILE"
@@ -1453,7 +1581,7 @@ load_state() {
 
 need_any_installed() {
   if ! any_installed; then
-    if [[ -x $HY_BIN || -n $(sb_bin) || -d $HY_DIR || -d $SB_DIR ]]; then
+    if [[ -x $HY_BIN || -n $(sb_bin) || -d $HY_DIR || -d $SB_DIR || -e $CDN_UNIT || -d $CDN_DIR ]]; then
       err "$(t no_state)"
     else
       err "$(t not_installed)"
@@ -1477,6 +1605,10 @@ need_vl_installed() {
 need_ss_installed() {
   need_any_installed || return 1
   ss_installed || { err "$(t ss_not_installed)"; return 1; }
+}
+
+need_cdn_installed() {
+  cdn_installed || { err "$(t cdn_missing)"; return 1; }
 }
 
 # ---------------------------------------------------------------------------
@@ -1506,7 +1638,7 @@ check_os() {
 
 install_deps() {
   local p missing=()
-  for p in curl ca-certificates openssl bind9-dnsutils iproute2; do
+  for p in curl ca-certificates openssl bind9-dnsutils iproute2 "$@"; do
     dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p")
   done
   ((${#missing[@]})) || return 0
@@ -1615,7 +1747,109 @@ port_users_except() {
   local proto=$1 port=$2 excl=${3:-} out
   out=$(ss -H -"$proto"lnp "sport = :$port" 2>/dev/null)
   [[ -n $excl ]] && out=$(grep -Ev "$excl" <<<"$out")
+  if [[ -z $out && $proto == t && $CDN_ENABLED == yes && $port == "$CDN_PORT" && ${4:-} != cdn ]]; then
+    out=$(t cdn_label)
+  fi
   printf '%s' "$out"
+}
+
+cdn_port_owner() {
+  local port=$1 https pid exclude=""
+  https=$(hy_effective_listen_https)
+  if [[ $port == 80 && $HY_ENABLED == yes ]] || [[ $https == *":$port" ]]; then
+    printf '%s' Hysteria2
+  elif [[ $VL_ENABLED == yes && $port == "$VL_PORT" ]]; then
+    printf '%s' REALITY
+  elif [[ $SS_ENABLED == yes && $port == "$SS_PORT" ]]; then
+    printf '%s' SS-2022
+  elif [[ $HY_ENABLED == yes && $OUT_ENABLED == yes && $port == "$HY_SOCKS_PORT" ]]; then
+    printf '%s' 'sing-box SOCKS5'
+  else
+    pid=$(systemctl show -p MainPID --value "$CDN_SERVICE" 2>/dev/null)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && exclude="pid=$pid,"
+    port_users_except t "$port" "$exclude" cdn
+  fi
+}
+
+collect_cdn_port() {
+  local requested=${OPT_CDN_PORT:-$OPT_PORT} port owner candidate def=$CDN_PORT
+  port=$requested
+  while :; do
+    if [[ -z $port ]]; then
+      if ((ASSUME_YES)); then port=$def; else
+        ask port "$(t cdn_port)" "$def"
+      fi
+    fi
+    if [[ $port =~ ^[0-9]{1,5}$ ]] && valid_ss_port "$port"; then
+      port=$((10#$port))
+      owner=$(cdn_port_owner "$port")
+      if [[ -z $owner ]]; then CDN_PORT=$port; return 0; fi
+      err "$(t cdn_conflict "$port" "$owner")"
+      for candidate in 8443 9443 10443 2053; do
+        [[ -z $(cdn_port_owner "$candidate") ]] && break
+      done
+      if [[ -z $(cdn_port_owner "$candidate") ]]; then
+        warn "$(t cdn_try_port "$candidate")"
+        def=$candidate
+      else
+        warn "$(t cdn_no_port)"
+      fi
+    else
+      err "$(t cdn_bad_port)"
+    fi
+    if [[ -n $requested ]] || ((ASSUME_YES)); then return 1; fi
+    port=""
+  done
+}
+
+validate_cdn_cert() {
+  local cert=$1 key=$2 cert_pub key_pub
+  valid_domain "$CDN_DOMAIN" && [[ -r $cert && -r $key ]] || return 1
+  openssl verify -partial_chain -trusted "$cert" -verify_hostname "$CDN_DOMAIN" "$cert" >/dev/null 2>&1 || return 1
+  cert_pub=$(openssl x509 -in "$cert" -pubkey -noout) || return 1
+  key_pub=$(openssl pkey -in "$key" -passin pass: -pubout 2>/dev/null) || return 1
+  [[ -n $cert_pub && $cert_pub == "$key_pub" ]]
+}
+
+collect_cdn_config() {
+  local domain=$OPT_CDN_DOMAIN
+  CDN_CERT_SOURCE=$OPT_CDN_CERT CDN_KEY_SOURCE=$OPT_CDN_KEY
+  if [[ -z $domain ]]; then
+    if ((ASSUME_YES)); then domain=$CDN_DOMAIN; else
+      ask domain "$(t cdn_domain)" "$CDN_DOMAIN"
+    fi
+  fi
+  domain=${domain,,}
+  valid_domain "$domain" || { err "$(t bad_domain)"; return 1; }
+  if [[ ( $HY_ENABLED == yes && $domain == "$HY_DOMAIN" ) ||
+        ( $VL_ENABLED == yes && $VL_ADDR_MODE == custom && $domain == "${VL_CUSTOM_ADDR,,}" ) ]]; then
+    err "$(t cdn_dupe_domain)"
+    return 1
+  fi
+  CDN_DOMAIN=$domain
+  collect_cdn_port || return 1
+
+  if [[ -z $CDN_CERT_SOURCE ]]; then
+    if ((ASSUME_YES)); then CDN_CERT_SOURCE=$CDN_CERT; else
+      local old_cert="" old_key=""
+      [[ -f $CDN_CERT ]] && old_cert=$CDN_CERT
+      [[ -f $CDN_KEY ]] && old_key=$CDN_KEY
+      ask CDN_CERT_SOURCE "$(t cdn_cert)" "$old_cert"
+      [[ -n $CDN_KEY_SOURCE ]] || ask CDN_KEY_SOURCE "$(t cdn_key)" "$old_key"
+    fi
+  fi
+  if [[ -z $CDN_KEY_SOURCE ]]; then
+    if ((ASSUME_YES)); then CDN_KEY_SOURCE=$CDN_KEY; else
+      ask CDN_KEY_SOURCE "$(t cdn_key)"
+    fi
+  fi
+  if ! validate_cdn_cert "$CDN_CERT_SOURCE" "$CDN_KEY_SOURCE"; then
+    err "$(t cdn_cert_invalid "$CDN_DOMAIN")"
+    return 1
+  fi
+  CDN_UUID=${CDN_UUID:-$(gen_uuid)}
+  CDN_PATH=${CDN_PATH:-/$(openssl rand -hex 16)}
+  [[ -n $CDN_UUID && $CDN_PATH != / ]]
 }
 
 check_port80() {
@@ -1677,6 +1911,10 @@ check_landing_reachability() {
     err "$(t out_self_err)"
     return 2
   fi
+  if [[ $CDN_ENABLED == yes && ${host,,} == "$CDN_DOMAIN" ]]; then
+    err "$(t out_self_err)"
+    return 2
+  fi
   if valid_domain "${host,,}"; then
     a4=$(resolve "${host,,}" A)
     a6=$(resolve "${host,,}" AAAA)
@@ -1705,6 +1943,9 @@ collect_domain() {
     d=${d,,}; d=${d%.}
     if ! valid_domain "$d"; then
       err "$(t bad_domain)"; [[ -n $OPT_DOMAIN ]] && exit 1; d=""; continue
+    fi
+    if [[ $CDN_ENABLED == yes && $d == "$CDN_DOMAIN" ]]; then
+      err "$(t cdn_dupe_domain)"; [[ -n $OPT_DOMAIN ]] && exit 1; d=""; continue
     fi
     if check_domain_dns "$d"; then HY_DOMAIN=$d; return 0; fi
     [[ -n $OPT_DOMAIN ]] && exit 1
@@ -1886,6 +2127,7 @@ collect_vl_addr() {
   if [[ -n $OPT_ADDR ]]; then
     local h=${OPT_ADDR//[\[\]]/}
     valid_host "$h" || die "$(t bad_addr)"
+    if [[ $CDN_ENABLED == yes && ${h,,} == "$CDN_DOMAIN" ]]; then die "$(t cdn_dupe_domain)"; fi
     VL_ADDR_MODE=custom
     VL_CUSTOM_ADDR=$h
     return 0
@@ -1901,6 +2143,7 @@ collect_vl_addr() {
     while :; do
       ask custom "$(t ask_custom_addr)" "$VL_CUSTOM_ADDR"
       custom=${custom//[\[\]]/}
+      if [[ $CDN_ENABLED == yes && ${custom,,} == "$CDN_DOMAIN" ]]; then err "$(t cdn_dupe_domain)"; continue; fi
       valid_host "$custom" && { VL_ADDR_MODE=custom; VL_CUSTOM_ADDR=$custom; return 0; }
       err "$(t bad_addr)"
     done
@@ -2420,6 +2663,119 @@ install_sb_core() {
   [[ -n $(sb_bin) ]] || die "$(t sb_core_failed)"
 }
 
+cdn_version() { "$CDN_BIN" version 2>/dev/null | awk 'NR == 1 {print $2}'; }
+
+download_xray() (
+  local dest=$1 asset release tag digest tmp url
+  case $(dpkg --print-architecture) in
+    amd64) asset=Xray-linux-64.zip ;;
+    arm64) asset=Xray-linux-arm64-v8a.zip ;;
+    *) err "$(t cdn_unsupported_arch)"; return 1 ;;
+  esac
+  release=$(curl -fsSL --retry 2 --max-time 30 "$XRAY_RELEASES") || return 1
+  tag=$(jq -r '.tag_name' <<<"$release") || return 1
+  digest=$(jq -er --arg name "$asset" '.assets[] | select(.name == $name) | .digest' <<<"$release") || return 1
+  [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $digest =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  tmp=$(mktemp -d) || return 1
+  trap 'rm -rf "$tmp"' EXIT
+  url="https://github.com/XTLS/Xray-core/releases/download/$tag/$asset"
+  curl -fsSL --retry 2 --max-time 180 "$url" -o "$tmp/$asset" &&
+    (cd "$tmp" && printf '%s  %s\n' "${digest#sha256:}" "$asset" | sha256sum -c --status) &&
+    unzip -p "$tmp/$asset" xray >"$dest" && chmod 755 "$dest" &&
+    "$dest" version >/dev/null
+)
+
+prepare_cdn_service() {
+  local tmp group
+  if ! id "$CDN_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$CDN_USER" || return 1
+  fi
+  group=$(id -gn "$CDN_USER") || return 1
+  install -d -m 750 -o root -g "$group" "$CDN_DIR" &&
+    mkdir -p "${CDN_BIN%/*}" || return 1
+  if [[ ! -x $CDN_BIN ]]; then
+    tmp=$(mktemp "$CDN_BIN.XXXXXX") || return 1
+    info "$(t cdn_fetching)"
+    if ! { download_xray "$tmp" && mv -f "$tmp" "$CDN_BIN"; }; then
+      rm -f "$tmp"
+      err "$(t cdn_core_failed)"
+      return 1
+    fi
+  fi
+  if [[ ! -f $CDN_UNIT ]]; then
+    cat >"$CDN_UNIT" <<EOF
+[Unit]
+Description=nodectl Cloudflare CDN (Xray)
+After=network-online.target
+
+[Service]
+User=$CDN_USER
+ExecStart=$CDN_BIN run -config $CDN_CONF
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  fi
+}
+
+render_cdn_config() {
+  printf '%s\n' "$CDN_PORT" "$CDN_UUID" "$CDN_PATH" "$CDN_EGRESS" \
+    "$OUT_SERVER" "$OUT_PORT" "$OUT_METHOD" "$OUT_PASSWORD" "$1" "$2" |
+    jq -Rs '
+      split("\n") as [$port, $uuid, $path, $egress, $host, $remote_port, $method, $password, $cert, $key] |
+      {
+        log: {loglevel: "warning"},
+        inbounds: [{
+          listen: "::",
+          port: ($port | tonumber),
+          protocol: "vless",
+          settings: {clients: [{id: $uuid}], decryption: "none"},
+          streamSettings: {
+            network: "xhttp",
+            security: "tls",
+            tlsSettings: {
+              alpn: ["h2"],
+              certificates: [{certificateFile: $cert, keyFile: $key, oneTimeLoading: true}]
+            },
+            xhttpSettings: {path: $path, mode: "packet-up"}
+          }
+        }],
+        outbounds: [
+          if $egress == "shared" then
+            {protocol: "shadowsocks", settings: {address: $host, port: ($remote_port | tonumber), method: $method, password: $password}}
+          else {protocol: "freedom"} end
+        ]
+      }'
+}
+
+write_cdn_config() (
+  local stage group
+  group=$(id -gn "$CDN_USER") || return 1
+  stage=$(mktemp -d "$CDN_DIR/.candidate.XXXXXX") || return 1
+  trap 'rm -rf "$stage"' EXIT
+  if ! {
+    install -m 640 -o root -g "$group" -- "${CDN_CERT_SOURCE:-$CDN_CERT}" "$stage/origin.pem" &&
+      install -m 640 -o root -g "$group" -- "${CDN_KEY_SOURCE:-$CDN_KEY}" "$stage/origin.key" &&
+      validate_cdn_cert "$stage/origin.pem" "$stage/origin.key" &&
+      render_cdn_config "$stage/origin.pem" "$stage/origin.key" >"$stage/config.json" &&
+      "$CDN_BIN" run -test -config "$stage/config.json" &&
+      render_cdn_config "$CDN_CERT" "$CDN_KEY" >"$stage/config.json" &&
+      chgrp "$group" "$stage/config.json" && chmod 640 "$stage/config.json"
+  }; then
+    err "$(t cdn_check_config)"
+    return 1
+  fi
+  mv -f "$stage/origin.pem" "$CDN_CERT" && mv -f "$stage/origin.key" "$CDN_KEY" &&
+    mv -f "$stage/config.json" "$CDN_CONF" || return 2
+)
+
 gen_reality_keypair() {
   local sb out priv pub
   sb=$(sb_bin)
@@ -2459,7 +2815,7 @@ EOF
 }
 
 write_hy_config() {
-  local tmp lhttps
+  local tmp lhttps rc=0
   lhttps=$(hy_effective_listen_https)
   tmp=$(mktemp) || die "mktemp failed"
   {
@@ -2509,12 +2865,13 @@ write_hy_config() {
         ;;
     esac
   } >"$tmp"
-  install -m 640 -o root -g "$(hy_group)" "$tmp" "$HY_CONF"
+  install -m 640 -o root -g "$(hy_group)" "$tmp" "$HY_CONF" || rc=$?
   rm -f "$tmp"
+  return "$rc"
 }
 
 write_sb_config() {
-  local tmp sb sni hs_host hs_port ib_str="" b need_dns=0 resolver_line=""
+  local tmp sb sni hs_host hs_port ib_str="" b need_dns=0 resolver_line="" rc=0
   local -a inbounds=()
   sb=$(sb_bin)
 
@@ -2635,8 +2992,9 @@ EODIR
       return 1
     fi
   fi
-  install -m 640 -o root -g "$(sb_group)" "$tmp" "$SB_CONF"
+  install -m 640 -o root -g "$(sb_group)" "$tmp" "$SB_CONF" || rc=$?
   rm -f "$tmp"
+  return "$rc"
 }
 
 tune_hy_sysctl() {
@@ -2748,6 +3106,7 @@ required_ports_desc() {
   if [[ $SS_ENABLED == yes ]]; then
     items+=("TCP $SS_PORT" "UDP $SS_PORT")
   fi
+  [[ $CDN_ENABLED == yes ]] && items+=("TCP $CDN_PORT (Cloudflare)")
   local out="" p
   for p in "${items[@]}"; do
     [[ -n $out ]] && out+=", "
@@ -2856,14 +3215,37 @@ restart_and_verify_sb() {
   return 1
 }
 
+cdn_listener_ready() {
+  local pid
+  pid=$(systemctl show -p MainPID --value "$CDN_SERVICE" 2>/dev/null) || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+    grep -Fq "pid=$pid," <<<"$(ss -H -tlnp "sport = :$CDN_PORT" 2>/dev/null)"
+}
+
+restart_and_verify_cdn() {
+  local i
+  if systemctl restart "$CDN_SERVICE"; then
+    for ((i = 0; i < 15; i++)); do
+      if systemctl is-active --quiet "$CDN_SERVICE" && cdn_listener_ready; then return 0; fi
+      systemctl is-failed --quiet "$CDN_SERVICE" && break
+      sleep 1
+    done
+  fi
+  err "$(t cdn_start_failed "$CDN_PORT")"
+  journalctl -u "$CDN_SERVICE" -n 15 --no-pager >&2
+  return 1
+}
+
 # ---- Atomic backups & coordinated apply_changes ---------------------------
 backup_configs() {
-  LAST_BACKUP_TS=$(date +%Y%m%d-%H%M%S)
-  mkdir -p "$BACKUP_DIR"
-  chmod 700 "$BACKUP_DIR"
-  [[ -f $STATE_FILE ]] && cp -a "$STATE_FILE" "$BACKUP_DIR/state.env.$LAST_BACKUP_TS"
-  [[ -f $HY_CONF ]] && cp -a "$HY_CONF" "$BACKUP_DIR/hy-config.yaml.$LAST_BACKUP_TS"
-  [[ -f $SB_CONF ]] && cp -a "$SB_CONF" "$BACKUP_DIR/sb-config.json.$LAST_BACKUP_TS"
+  LAST_BACKUP_TS="$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"
+  mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR" || return 1
+  [[ ! -f $STATE_FILE ]] || cp -a "$STATE_FILE" "$BACKUP_DIR/state.env.$LAST_BACKUP_TS" || return 1
+  [[ ! -f $HY_CONF ]] || cp -a "$HY_CONF" "$BACKUP_DIR/hy-config.yaml.$LAST_BACKUP_TS" || return 1
+  [[ ! -f $SB_CONF ]] || cp -a "$SB_CONF" "$BACKUP_DIR/sb-config.json.$LAST_BACKUP_TS" || return 1
+  if [[ ${1:-} == cdn && -f $CDN_CONF ]]; then
+    cp -a "$CDN_DIR" "$BACKUP_DIR/cdn.$LAST_BACKUP_TS" || return 1
+  fi
   local f ts
   # shellcheck disable=SC2012
   while read -r f; do
@@ -2871,17 +3253,30 @@ backup_configs() {
     ts=${f##*.state.env.}
     ts=${f##*state.env.}
     rm -f "$BACKUP_DIR/state.env.$ts" "$BACKUP_DIR/hy-config.yaml.$ts" "$BACKUP_DIR/sb-config.json.$ts"
+    rm -rf "$BACKUP_DIR/cdn.$ts"
   done < <(ls -1t "$BACKUP_DIR"/state.env.* 2>/dev/null | tail -n +11)
 }
 
-restore_backup() {
-  local ts=$1
-  [[ -f "$BACKUP_DIR/state.env.$ts" ]] && install -m 600 "$BACKUP_DIR/state.env.$ts" "$STATE_FILE"
-  [[ -f "$BACKUP_DIR/hy-config.yaml.$ts" ]] && install -m 640 -o root -g "$(hy_group)" "$BACKUP_DIR/hy-config.yaml.$ts" "$HY_CONF"
-  if [[ -f "$BACKUP_DIR/sb-config.json.$ts" ]]; then
-    install -m 640 -o root -g "$(sb_group)" "$BACKUP_DIR/sb-config.json.$ts" "$SB_CONF"
+restore_cdn_backup() {
+  local ts=$1 was_active=$2
+  if [[ -d $BACKUP_DIR/cdn.$ts ]]; then
+    cp -a "$BACKUP_DIR/cdn.$ts/." "$CDN_DIR/" || return 1
+    if ((was_active)); then restart_and_verify_cdn; else systemctl stop "$CDN_SERVICE"; fi
   else
-    rm -f "$SB_CONF"
+    systemctl disable --now "$CDN_SERVICE" >/dev/null 2>&1 || return 1
+    rm -f "$CDN_CONF" "$CDN_CERT" "$CDN_KEY"
+  fi
+}
+
+restore_backup() {
+  local ts=$1 rc=0
+  [[ ! -f "$BACKUP_DIR/state.env.$ts" ]] || install -m 600 "$BACKUP_DIR/state.env.$ts" "$STATE_FILE" || rc=1
+  [[ ! -f "$BACKUP_DIR/hy-config.yaml.$ts" ]] ||
+    install -m 640 -o root -g "$(hy_group)" "$BACKUP_DIR/hy-config.yaml.$ts" "$HY_CONF" || rc=1
+  if [[ -f "$BACKUP_DIR/sb-config.json.$ts" ]]; then
+    install -m 640 -o root -g "$(sb_group)" "$BACKUP_DIR/sb-config.json.$ts" "$SB_CONF" || rc=1
+  else
+    rm -f "$SB_CONF" || rc=1
   fi
   load_state
   sync_sb_systemd_dropin
@@ -2890,35 +3285,56 @@ restore_backup() {
     systemctl disable --now "$SB_SERVICE" >/dev/null 2>&1 || true
   fi
   if [[ $(hy_effective_listen_https) == :* ]]; then
-    sb_needed && systemctl restart "$SB_SERVICE" >/dev/null 2>&1
-    [[ $HY_ENABLED == yes ]] && restart_and_verify_hy >/dev/null 2>&1
+    if sb_needed; then systemctl restart "$SB_SERVICE" >/dev/null 2>&1 || rc=1; fi
+    if [[ $HY_ENABLED == yes ]]; then restart_and_verify_hy >/dev/null 2>&1 || rc=1; fi
   else
-    [[ $HY_ENABLED == yes ]] && restart_and_verify_hy >/dev/null 2>&1
-    sb_needed && systemctl restart "$SB_SERVICE" >/dev/null 2>&1
+    if [[ $HY_ENABLED == yes ]]; then restart_and_verify_hy >/dev/null 2>&1 || rc=1; fi
+    if sb_needed; then systemctl restart "$SB_SERVICE" >/dev/null 2>&1 || rc=1; fi
   fi
+  return "$rc"
 }
 
-# apply_changes <hy|sb|vl|both> [--firewall] [--quiet-share]
+rollback_apply() {
+  local scope=$1 with_cdn=$2 was_active=$3 ok=1
+  if [[ $scope == cdn ]]; then
+    load_state
+  else
+    restore_backup "$LAST_BACKUP_TS" || ok=0
+  fi
+  if ((with_cdn)); then restore_cdn_backup "$LAST_BACKUP_TS" "$was_active" || ok=0; fi
+  if ((ok)); then warn "$(t backup_restored)"; else err "$(t cdn_rollback_failed)"; fi
+  return 1
+}
+
+# apply_changes <hy|sb|vl|both|cdn> [--cdn] [--firewall] [--quiet-share]
 # Automatically orders service restarts when public TCP ports hand off between HY2 and sing-box.
 apply_changes() {
-  local scope=${1:-both} fw_hint=0 quiet_share=0 ok=1 a
+  local scope=${1:-both} fw_hint=0 quiet_share=0 with_cdn=0 cdn_was_active=0 ok=1 a cdn_write_rc=0
   shift || true
   for a in "$@"; do
     [[ $a == --firewall ]] && fw_hint=1
     [[ $a == --quiet-share ]] && quiet_share=1
+    [[ $a == --cdn ]] && with_cdn=1
   done
   [[ $scope == vl ]] && scope=sb
+  [[ $scope == cdn ]] && with_cdn=1
 
-  backup_configs
-  if [[ $HY_ENABLED == yes ]]; then write_hy_config; fi
-  if sb_needed; then
-    if ! write_sb_config; then
-      restore_backup "$LAST_BACKUP_TS"
-      warn "$(t backup_restored)"
+  if ((with_cdn)); then
+    systemctl is-active --quiet "$CDN_SERVICE" && cdn_was_active=1
+    backup_configs cdn || return 1
+    write_cdn_config || cdn_write_rc=$?
+    if ((cdn_write_rc)); then
+      if ((cdn_write_rc == 2)); then rollback_apply cdn 1 "$cdn_was_active"; else load_state; fi
       return 1
     fi
+  else
+    backup_configs || return 1
   fi
-  save_state
+  if [[ $scope != cdn ]]; then
+    if [[ $HY_ENABLED == yes ]]; then write_hy_config || ok=0; fi
+    if sb_needed; then write_sb_config || ok=0; fi
+  fi
+  ((ok)) || { rollback_apply "$scope" "$with_cdn" "$cdn_was_active"; return 1; }
 
   if [[ $scope == both ]]; then
     if ! sb_needed; then
@@ -2943,14 +3359,15 @@ apply_changes() {
     fi
   fi
 
-  if ((ok)); then
+  if ((ok && with_cdn)); then
+    restart_and_verify_cdn && systemctl enable "$CDN_SERVICE" >/dev/null 2>&1 || ok=0
+  fi
+  if ((ok)) && save_state; then
     ((fw_hint)) && warn_firewall
     ((quiet_share)) || show_share
     return 0
   fi
-  restore_backup "$LAST_BACKUP_TS"
-  warn "$(t backup_restored)"
-  return 1
+  rollback_apply "$scope" "$with_cdn" "$cdn_was_active"
 }
 
 # ---------------------------------------------------------------------------
@@ -2991,10 +3408,10 @@ detect_installed_version() {
 version_state() {
   local v
   if [[ ! -f $STATE_FILE && ! -f $LEGACY_HY_STATE ]]; then
-    if [[ -x $HY_BIN || -d $HY_DIR || -f $SB_CONF ]]; then echo partial; else echo none; fi
+    if [[ -x $HY_BIN || -d $HY_DIR || -f $SB_CONF || -x $CDN_BIN || -e $CDN_UNIT ]]; then echo partial; else echo none; fi
     return
   fi
-  if ! hy_core_present && ! sb_core_present; then
+  if ! hy_core_present && ! sb_core_present && ! cdn_core_present; then
     echo partial
     return
   fi
@@ -3165,6 +3582,7 @@ do_install_both() {
 
   HY_ENABLED=yes
   VL_ENABLED=yes
+  if [[ $OUT_ENABLED == yes ]]; then ensure_socks_port; fi
   if [[ -n $OPT_VL_MASQ || -n $OPT_SNI ]]; then
     collect_vl_masq yes
   else
@@ -3250,23 +3668,33 @@ do_install_hy() {
   print_install_summary hy2
   confirm "$(t proceed)" y || { load_state; info "$(t aborted)"; return 0; }
 
-  local had_sb=0
-  sb_core_present && had_sb=1
-  ((had_sb)) && backup_configs
+  local needs_sb=0 had_hy_config=0
+  [[ -f $HY_CONF ]] && had_hy_config=1
+  if sb_needed; then
+    needs_sb=1
+    backup_configs || return 1
+    install_sb_core
+    prepare_sb_dirs
+  fi
   install_hy_core
   prepare_hy_dirs
   tune_hy_sysctl
   info "$(t writing_config)"
-  write_hy_config
-  if sb_needed && ((had_sb)); then
-    write_sb_config || { restore_backup "$LAST_BACKUP_TS"; warn "$(t backup_restored)"; return 1; }
+  write_hy_config || return 1
+  if ((needs_sb)); then
+    if ! write_sb_config; then
+      if ((!had_hy_config)); then rm -f "$HY_CONF"; fi
+      restore_backup "$LAST_BACKUP_TS"
+      warn "$(t backup_restored)"
+      return 1
+    fi
   fi
   warn_firewall
   save_state
   install_shortcut
 
   local ok=1
-  if sb_needed && ((had_sb)); then
+  if ((needs_sb)); then
     if [[ $(hy_effective_listen_https) == :* ]]; then
       restart_and_verify_sb || ok=0
       ((ok)) && { restart_and_verify_hy || ok=0; }
@@ -3275,6 +3703,10 @@ do_install_hy() {
       ((ok)) && { restart_and_verify_sb || ok=0; }
     fi
     if ((!ok)); then
+      if ((!had_hy_config)); then
+        systemctl disable --now "$HY_SERVICE" >/dev/null 2>&1 || true
+        rm -f "$HY_CONF"
+      fi
       restore_backup "$LAST_BACKUP_TS"
       warn "$(t backup_restored)"
       return 1
@@ -3397,12 +3829,68 @@ do_install_ss() {
   info "$(t install_done)"
 }
 
+cdn_egress_label() {
+  if [[ $CDN_EGRESS == shared ]]; then
+    t cdn_egress_shared "$(uri_host "$OUT_SERVER"):$OUT_PORT"
+  else
+    t cdn_egress_direct
+  fi
+}
+
+show_cdn_details() {
+  printf '  %s: %s:443 (XHTTP packet-up, HTTP/2)\n' "$(t cdn_endpoint)" "$CDN_DOMAIN"
+  printf '  %s: TCP %s\n' "$(t cdn_origin)" "$CDN_PORT"
+  printf '  %s\n' "$(cdn_egress_label)"
+}
+
+do_install_cdn() {
+  require_manageable || return 1
+  check_os
+  load_state
+  local was_enabled=$CDN_ENABLED confirm_default=y CDN_CERT_SOURCE="" CDN_KEY_SOURCE=""
+  case $OPT_CDN_EGRESS in
+    '') ;;
+    direct) CDN_EGRESS=direct ;;
+    shared)
+      [[ $OUT_ENABLED == yes ]] || { err "$(t cdn_shared_required)"; return 1; }
+      CDN_EGRESS=shared
+      ;;
+    *) err "$(t unknown_arg "$OPT_CDN_EGRESS")"; return 1 ;;
+  esac
+  install_deps jq unzip
+  collect_cdn_config || { load_state; return 1; }
+
+  title "$(t summary_title)"
+  show_cdn_details
+  [[ $was_enabled == yes ]] && confirm_default=n
+  confirm "$(t proceed)" "$confirm_default" || { load_state; info "$(t aborted)"; return 0; }
+
+  if ! { prepare_cdn_service && systemctl daemon-reload; }; then
+    [[ $was_enabled != yes ]] && remove_cdn_files
+    load_state
+    return 1
+  fi
+  CDN_ENABLED=yes
+  if ! apply_changes cdn --quiet-share; then
+    [[ $was_enabled != yes ]] && remove_cdn_files
+    load_state
+    return 1
+  fi
+  install_shortcut
+  info "$(t cdn_guide "$CDN_DOMAIN" "$CDN_PORT")"
+  info "$(t fw_cloud "TCP $CDN_PORT (Cloudflare)")"
+  info "$(t cdn_ready)"
+  show_share cdn
+}
+
 do_install_dispatch() {
   require_manageable || return 1
   local mode=${TARGET,,} c
   if [[ -z $mode ]]; then
     if ((ASSUME_YES)); then
-      if [[ -n $OPT_SS_PORT$OPT_SS_PASSWORD$OPT_SS_NAME ]]; then
+      if [[ -n $OPT_CDN_DOMAIN$OPT_CDN_PORT$OPT_CDN_CERT$OPT_CDN_KEY$OPT_CDN_EGRESS ]]; then
+        mode=cdn
+      elif [[ -n $OPT_SS_PORT$OPT_SS_PASSWORD$OPT_SS_NAME ]]; then
         mode=landing
       elif [[ -n $OPT_DOMAIN && -n $OPT_MASQ ]]; then
         if [[ -n $OPT_UUID$OPT_FP$OPT_VL_PORT$OPT_VL_MASQ$OPT_SNI ]]; then mode=both; else mode=hy2; fi
@@ -3417,13 +3905,15 @@ do_install_dispatch() {
       echo "  2. $(t im_hy2)"
       echo "  3. $(t im_vless)"
       echo "  4. $(t im_landing)"
+      echo "  5. $(t cdn_install)"
       while :; do
-        ask c "$(t choose) [1-4]" "1"
+        ask c "$(t choose) [1-5]" "1"
         case ${c//[[:space:]]/} in
           1) mode=both; break ;;
           2) mode=hy2; break ;;
           3) mode=vless; break ;;
           4) mode=landing; break ;;
+          5) mode=cdn; break ;;
           *) err "$(t invalid_choice)" ;;
         esac
       done
@@ -3434,6 +3924,7 @@ do_install_dispatch() {
     hy2 | hysteria | hysteria2) do_install_hy ;;
     vless | reality) do_install_vl ;;
     landing | ss | ss2022) do_install_ss ;;
+    cdn) do_install_cdn ;;
     *) die "$(t unknown_arg "$mode")" ;;
   esac
 }
@@ -3470,12 +3961,36 @@ do_update_sb() {
   restart_and_verify_sb
 }
 
+do_update_cdn() (
+  need_cdn_installed && require_manageable || return 1
+  local work old new
+  work=$(mktemp -d "${CDN_BIN%/*}/.update.XXXXXX") || return 1
+  trap 'rm -rf "$work"' EXIT
+  old=$(cdn_version)
+  info "$(t cdn_fetching)"
+  if ! download_xray "$work/xray"; then err "$(t cdn_core_failed)"; return 1; fi
+  new=$("$work/xray" version | awk 'NR == 1 {print $2}')
+  if [[ $old == "$new" ]]; then info "$(t no_change)"; return 0; fi
+  "$work/xray" run -test -config "$CDN_CONF" || { err "$(t cdn_check_config)"; return 1; }
+  cp -p "$CDN_BIN" "$work/previous" && mv -f "$work/xray" "$CDN_BIN" || return 1
+  if ! restart_and_verify_cdn; then
+    if mv -f "$work/previous" "$CDN_BIN" && restart_and_verify_cdn; then
+      warn "$(t backup_restored)"
+    else
+      err "$(t cdn_rollback_failed)"
+    fi
+    return 1
+  fi
+  info "$(t update_done "Xray" "${old:--}" "${new:--}")"
+)
+
 do_update_all() {
   need_any_installed || return 1
   require_manageable || return 1
   local rc=0
   if hy_installed; then do_update_hy || rc=1; fi
   if sb_needed && sb_core_present; then do_update_sb || rc=1; fi
+  if cdn_installed; then do_update_cdn || rc=1; fi
   return $rc
 }
 
@@ -3502,6 +4017,14 @@ remove_sb_files() {
   rm -rf "$SB_DIR" "$SB_DATA"
   rm -f /usr/local/bin/sing-box /etc/systemd/system/sing-box.service
   rm -f /etc/systemd/system/multi-user.target.wants/sing-box.service
+}
+
+remove_cdn_files() {
+  if [[ -f $CDN_UNIT ]]; then
+    systemctl disable --now "$CDN_SERVICE" >/dev/null 2>&1 || return 1
+  fi
+  rm -f "$CDN_BIN" "$CDN_UNIT" && rm -rf "$CDN_DIR" || return 1
+  systemctl daemon-reload
 }
 
 finalize_full_cleanup() {
@@ -3537,7 +4060,7 @@ do_uninstall_hy() {
 
   HY_ENABLED=no
   HY_DOMAIN="" HY_EMAIL="" HY_PASSWORD="" HY_MASQ_URL="" HY_NAME=""
-  if ! vl_installed && ! ss_installed; then
+  if ! vl_installed && ! ss_installed && [[ $CDN_ENABLED != yes ]]; then
     OUT_ENABLED=no OUT_SERVER="" OUT_PORT=0 OUT_PASSWORD="" OUT_NAME=""
     [[ -n $(sb_bin) || -d $SB_DIR ]] && remove_sb_files
     finalize_full_cleanup
@@ -3546,6 +4069,8 @@ do_uninstall_hy() {
   systemctl daemon-reload
   if sb_needed; then
     write_sb_config && restart_and_verify_sb >/dev/null 2>&1 || true
+  elif [[ $OUT_ENABLED == yes && -f $SB_CONF ]]; then
+    remove_sb_files
   fi
   save_state
   info "$(t uninstall_hy_done)"
@@ -3570,7 +4095,7 @@ do_uninstall_vl() {
   if ufw_active; then warn "$(t fw_ufw_uninstall "TCP $old_port")"; fi
   systemctl daemon-reload
 
-  if hy_installed || ss_installed; then
+  if hy_installed || ss_installed || [[ $CDN_ENABLED == yes ]]; then
     if hy_installed && [[ $HY_TCP_MASQ == yes && -z $(port_users_except t "$HY_PORT" '"hysteria"') ]]; then
       write_hy_config
       restart_and_verify_hy >/dev/null 2>&1 || true
@@ -3603,7 +4128,7 @@ do_uninstall_ss() {
   fi
   systemctl daemon-reload
 
-  if hy_installed || vl_installed; then
+  if hy_installed || vl_installed || [[ $CDN_ENABLED == yes ]]; then
     save_state
     info "$(t uninstall_ss_done)"
     show_share
@@ -3612,19 +4137,37 @@ do_uninstall_ss() {
   finalize_full_cleanup
 }
 
+do_uninstall_cdn() {
+  load_state
+  if [[ $CDN_ENABLED != yes && ! -e $CDN_UNIT && ! -x $CDN_BIN ]]; then err "$(t cdn_missing)"; return 1; fi
+  confirm "$(t cdn_remove_ask)" n || { info "$(t aborted)"; return 0; }
+  remove_cdn_files || return 1
+  CDN_ENABLED=no CDN_DOMAIN="" CDN_PORT=8443 CDN_UUID="" CDN_PATH="" CDN_EGRESS=direct
+  info "$(t cdn_removed)"
+  if [[ $HY_ENABLED == yes || $VL_ENABLED == yes || $SS_ENABLED == yes ]]; then
+    save_state
+  else
+    finalize_full_cleanup
+  fi
+}
+
 do_uninstall_all() {
   load_state
-  if [[ ! -x $HY_BIN && ! -d $HY_DIR && -z $(sb_bin) && ! -d $SB_DIR ]]; then
+  if [[ ! -x $HY_BIN && ! -d $HY_DIR && -z $(sb_bin) && ! -d $SB_DIR && ! -e $CDN_UNIT && ! -x $CDN_BIN ]]; then
     err "$(t not_installed)"
     return 1
   fi
   confirm "$(t uninstall_all_confirm)" n || { info "$(t aborted)"; return 0; }
   local ports
   ports=$(required_ports_desc)
+  if [[ -e $CDN_UNIT || -x $CDN_BIN || $CDN_ENABLED == yes ]]; then
+    remove_cdn_files || return 1
+    info "$(t cdn_removed)"
+  fi
   [[ -x $HY_BIN || -d $HY_DIR ]] && remove_hy_files
   [[ -n $(sb_bin) || -d $SB_DIR ]] && remove_sb_files
   if [[ -n $ports ]] && ufw_active; then warn "$(t fw_ufw_uninstall "$ports")"; fi
-  HY_ENABLED=no VL_ENABLED=no SS_ENABLED=no OUT_ENABLED=no
+  HY_ENABLED=no VL_ENABLED=no SS_ENABLED=no OUT_ENABLED=no CDN_ENABLED=no
   finalize_full_cleanup
 }
 
@@ -3634,6 +4177,7 @@ do_uninstall_dispatch() {
     hy2 | hysteria | hysteria2) do_uninstall_hy ;;
     vless | reality) do_uninstall_vl ;;
     landing | ss | ss2022) do_uninstall_ss ;;
+    cdn) do_uninstall_cdn ;;
     *) die "$(t unknown_arg "$TARGET")" ;;
   esac
 }
@@ -3642,6 +4186,7 @@ do_uninstall_dispatch() {
 do_outbound_status() {
   need_any_installed || return 1
   title "$(t out_info_title)"
+  if cdn_installed; then printf '  %s\n' "$(cdn_egress_label)"; fi
   if [[ $SS_ENABLED == yes ]]; then
     printf '  %s\n' "$(t out_lbl_self "$SS_PORT")"
     return 0
@@ -3659,6 +4204,18 @@ do_outbound_status() {
   check_landing_reachability "$OUT_SERVER" "$OUT_PORT" || true
 }
 
+apply_outbound_changes() {
+  local -a args=(--quiet-share)
+  local scope=sb
+  if ! hy_installed && ! vl_installed; then
+    if [[ $1 == yes ]]; then apply_changes cdn --quiet-share; else save_state; fi
+    return $?
+  fi
+  if [[ $1 == yes ]]; then args+=(--cdn); fi
+  if hy_installed; then scope=both; fi
+  apply_changes "$scope" "${args[@]}"
+}
+
 do_outbound_set() {
   need_any_installed || return 1
   require_manageable || return 1
@@ -3666,7 +4223,7 @@ do_outbound_set() {
     err "$(t out_conflict_ss)"
     return 1
   fi
-  if ! hy_installed && ! vl_installed; then
+  if ! hy_installed && ! vl_installed && ! cdn_installed; then
     err "$(t out_need_proto)"
     return 1
   fi
@@ -3681,15 +4238,18 @@ do_outbound_set() {
   fi
 
   OUT_ENABLED=yes
+  local with_cdn=no
+  if cdn_installed && [[ $CDN_EGRESS == shared ]]; then
+    with_cdn=yes
+    info "$(t cdn_out_changed)"
+  fi
   if hy_installed; then
     ensure_socks_port
+    install_sb_core
+    prepare_sb_dirs
   fi
-  install_sb_core
-  prepare_sb_dirs
 
-  local scope=sb
-  hy_installed && scope=both
-  if apply_changes "$scope" --quiet-share; then
+  if apply_outbound_changes "$with_cdn"; then
     info "$(t out_set_ok "$(uri_host "$OUT_SERVER")" "$OUT_PORT")"
     return 0
   fi
@@ -3704,17 +4264,94 @@ do_outbound_clear() {
     info "$(t out_status_direct)"
     return 0
   fi
-  confirm "$(t out_clear_confirm)" n || { info "$(t aborted)"; return 0; }
+  local with_cdn=no prompt=out_clear_confirm
+  if cdn_installed && [[ $CDN_EGRESS == shared ]]; then
+    with_cdn=yes prompt=cdn_clear_ask
+  fi
+  confirm "$(t "$prompt")" n || { info "$(t aborted)"; return 0; }
   OUT_ENABLED=no
+  CDN_EGRESS=direct
   OUT_SERVER="" OUT_PORT=0 OUT_PASSWORD="" OUT_NAME=""
-  local scope=sb
-  hy_installed && scope=both
-  if apply_changes "$scope" --quiet-share; then
+  if apply_outbound_changes "$with_cdn"; then
     info "$(t out_clear_ok)"
     return 0
   fi
   return 1
 }
+
+set_cdn_egress() {
+  need_cdn_installed && require_manageable || return 1
+  local mode=$1
+  if [[ $mode == "$CDN_EGRESS" ]]; then info "$(t no_change)"; return 0; fi
+  if [[ $mode == shared && $OUT_ENABLED != yes ]]; then err "$(t cdn_shared_required)"; return 1; fi
+  CDN_EGRESS=$mode
+  if apply_changes cdn --quiet-share; then info "$(cdn_egress_label)"; else load_state; return 1; fi
+}
+
+cdn_use_direct() { set_cdn_egress direct; }
+cdn_use_shared() { set_cdn_egress shared; }
+
+render_cdn_probe_config() {
+  printf '%s\n' "$CDN_DOMAIN" "$CDN_UUID" "$CDN_PATH" "$1" "$2" | jq -Rs '
+    split("\n") as [$domain, $uuid, $path, $port, $password] |
+    {
+      log: {loglevel: "warning"},
+      inbounds: [{
+        listen: "127.0.0.1", port: ($port | tonumber), protocol: "socks",
+        settings: {auth: "password", accounts: [{user: "nodectl", pass: $password}]}
+      }],
+      outbounds: [{
+        protocol: "vless",
+        settings: {address: $domain, port: 443, id: $uuid, encryption: "none"},
+        streamSettings: {
+          network: "xhttp", security: "tls",
+          tlsSettings: {serverName: $domain, alpn: ["h2"]},
+          xhttpSettings: {host: $domain, path: $path, mode: "packet-up"}
+        }
+      }]
+    }'
+}
+
+check_cdn_connection() (
+  need_cdn_installed || return 1
+  local headers work client_pid="" exit_ip i port="" password listening=no
+  if ! { headers=$(curl --noproxy '*' --http2 -sSI --max-time 10 "https://$CDN_DOMAIN/") &&
+    grep -qi '^HTTP/2 ' <<<"$headers" && grep -qi '^cf-ray:' <<<"$headers"; }; then
+    err "$(t cdn_test_failed)"
+    return 1
+  fi
+  work=$(mktemp -d /tmp/nodectl-check.XXXXXX) || return 1
+  trap 'if [[ -n $client_pid ]]; then kill "$client_pid" 2>/dev/null; wait "$client_pid" 2>/dev/null; fi; rm -rf "$work"' EXIT
+  trap 'exit 130' INT TERM
+  for ((i = 0; i < 16; i++)); do
+    port=$((49152 + RANDOM % 16384))
+    if [[ -z $(port_users_except t "$port") ]]; then break; fi
+    port=""
+  done
+  [[ -n $port ]] || { err "$(t cdn_test_failed)"; return 1; }
+  password=$(openssl rand -hex 16) || return 1
+  render_cdn_probe_config "$port" "$password" >"$work/client.json" || return 1
+  "$CDN_BIN" run -config "$work/client.json" >"$work/log" 2>&1 &
+  client_pid=$!
+  for ((i = 0; i < 30; i++)); do
+    if grep -Fq "pid=$client_pid," <<<"$(ss -H -tlnp "sport = :$port" 2>/dev/null)"; then
+      listening=yes
+      break
+    fi
+    kill -0 "$client_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if [[ $listening == yes ]] &&
+    exit_ip=$(printf 'proxy-user = "nodectl:%s"\n' "$password" |
+      curl --config - --noproxy '' --proxy "socks5h://127.0.0.1:$port" -fsS --max-time 20 https://api64.ipify.org) &&
+    { valid_ipv4 "$exit_ip" || valid_ipv6 "$exit_ip"; }; then
+    info "$(t cdn_test_ok "$exit_ip")"
+    return 0
+  fi
+  err "$(t cdn_test_failed)"
+  tail -n 15 "$work/log" >&2
+  return 1
+)
 
 # Only node share links are printed (no client configs or QR codes).
 show_share() {
@@ -3736,6 +4373,10 @@ show_share() {
     uinfo=$(b64url_nopad "$SS_METHOD:$SS_PASSWORD")
     echo "ss://$uinfo@$s_addr:$SS_PORT#$(urlencode "$SS_NAME")"
   fi
+  if [[ $filter == cdn ]]; then need_cdn_installed || return 1; fi
+  if [[ ($filter == all || $filter == cdn) ]] && cdn_installed; then
+    echo "vless://$CDN_UUID@$CDN_DOMAIN:443?encryption=none&security=tls&sni=$CDN_DOMAIN&alpn=h2&type=xhttp&host=$CDN_DOMAIN&path=$(urlencode "$CDN_PATH")&mode=packet-up#$(urlencode "CDN-$CDN_DOMAIN")"
+  fi
 }
 
 show_status() {
@@ -3748,6 +4389,7 @@ show_status() {
     title "sing-box"
     systemctl status "$SB_SERVICE" --no-pager -l 2>/dev/null | head -n 10
   fi
+  if cdn_installed; then show_cdn_status; fi
   title "$(t listening)"
   if hy_installed; then
     ss -H -ulnp "sport = :$HY_PORT" 2>/dev/null
@@ -3766,12 +4408,23 @@ show_status() {
     ss -H -tlnp "sport = :$SS_PORT" 2>/dev/null
     ss -H -ulnp "sport = :$SS_PORT" 2>/dev/null
   fi
+  if cdn_installed; then
+    ss -H -tlnp "sport = :$CDN_PORT" 2>/dev/null
+  fi
   if [[ $OUT_ENABLED == yes && $HY_ENABLED == yes ]]; then
     ss -H -tlnp "sport = :$HY_SOCKS_PORT" 2>/dev/null
   fi
   echo
   printf '%s: %s\n' "$(t lbl_outbound)" "$(out_hub_label)"
   printf '%s\n' "$(t bbr_cur "$(bbr_cc)" "$(bbr_qdisc)")"
+}
+
+show_cdn_status() {
+  need_cdn_installed || return 1
+  title "$(t cdn_label)"
+  systemctl status "$CDN_SERVICE" --no-pager -l 2>/dev/null | head -n 10
+  show_cdn_details
+  if ! cdn_listener_ready; then warn "$(t cdn_start_failed "$CDN_PORT")"; fi
 }
 
 show_hy_logs() {
@@ -3792,6 +4445,14 @@ show_sb_logs() {
 }
 
 show_vl_logs() { show_sb_logs; }
+
+show_cdn_logs() {
+  need_cdn_installed || return 1
+  info "$(t logs_hint)"
+  trap ':' INT
+  journalctl -u "$CDN_SERVICE" -n 50 -f --no-pager
+  trap - INT
+}
 
 find_cert() { find "$HY_ACME_DIR" -type f -name "$HY_DOMAIN.crt" 2>/dev/null | head -n 1; }
 
@@ -3977,6 +4638,7 @@ modify_vl_addr() {
     while :; do
       ask custom "$(t ask_custom_addr)" "${VL_CUSTOM_ADDR:-$cur_desc}"
       custom=${custom//[\[\]]/}
+      if [[ $CDN_ENABLED == yes && ${custom,,} == "$CDN_DOMAIN" ]]; then err "$(t cdn_dupe_domain)"; continue; fi
       if valid_host "$custom"; then VL_CUSTOM_ADDR=$custom; break; fi
       err "$(t bad_addr)"
     done
@@ -4110,6 +4772,9 @@ print_header() {
           printf '   %-10s: %s\n' "$(t lbl_outbound)" "$(out_hub_label)"
         fi
       fi
+      if [[ $CDN_ENABLED == yes ]]; then
+        proto_status_line CDN yes "$CDN_SERVICE" "$(cdn_version)" "$CDN_DOMAIN:443 -> TCP $CDN_PORT"
+      fi
       printf '   %-10s: %s (%s)\n' "TCP BBR" "$(bbr_cc)" "$(bbr_qdisc)"
       ;;
     partial)
@@ -4148,6 +4813,7 @@ menu_render() {
 menu_loop() {
   local builder=$1 heading=${2:-} c idx
   while :; do
+    load_state
     "$builder" || return 0
     menu_render "${heading:+$(t "$heading")}"
     if ! read_choice c; then [[ -z $heading ]] && exit 0; return 0; fi
@@ -4163,7 +4829,18 @@ menu_loop() {
     if [[ ${MENU_KIND[idx]} == sub ]]; then
       "${MENU_FN[idx]}" || pause
     else
-      "${MENU_FN[idx]}"
+      case ${MENU_FN[idx]} in
+        do_install* | do_uninstall* | do_update* | do_outbound_set | do_outbound_clear | cdn_use_* | \
+        modify_* | toggle_hy_tcp_masq | reset_reality_keys | reissue_cert | \
+        restart_and_verify_* | hy_service_stop | vl_service_stop)
+          if lock_state; then
+            load_state
+            "${MENU_FN[idx]}"
+            unlock_state
+          fi
+          ;;
+        *) "${MENU_FN[idx]}" ;;
+      esac
       pause
     fi
   done
@@ -4174,6 +4851,7 @@ build_logs_menu() {
   menu_begin
   hy_installed && menu_item act show_hy_logs "$(t ml_hy)"
   if sb_needed && sb_core_present; then menu_item act show_sb_logs "$(t ml_sb)"; fi
+  if cdn_installed; then menu_item act show_cdn_logs "$(t cdn_logs)"; fi
 }
 menu_logs() { need_any_installed || return 1; menu_loop build_logs_menu m_logs_h; }
 
@@ -4182,6 +4860,7 @@ build_update_menu() {
   menu_item act do_update_all "$(t mu_all)"
   hy_installed && menu_item act do_update_hy "$(t m_update_hy)"
   if sb_needed && sb_core_present; then menu_item act do_update_sb "$(t m_update_sb)"; fi
+  if cdn_installed; then menu_item act do_update_cdn "$(t cdn_update)"; fi
 }
 menu_updates() { need_any_installed || return 1; require_manageable || return 1; menu_loop build_update_menu m_update_h; }
 
@@ -4284,6 +4963,26 @@ build_ss_mgr() {
 }
 menu_ss_mgr() { need_ss_installed || return 1; require_manageable || return 1; menu_loop build_ss_mgr m_ss_mgr_h; }
 
+build_cdn_mgr() {
+  cdn_installed || return 1
+  menu_begin
+  menu_section "$(t m_sec_common)"
+  menu_item act show_cdn_status "$(t m_status)"
+  menu_item act check_cdn_connection "$(t cdn_test)"
+  menu_item act show_cdn_logs "$(t cdn_logs)"
+  menu_section "$(t m_sec_proto)"
+  if [[ $CDN_EGRESS == shared ]]; then
+    menu_item act cdn_use_direct "$(t cdn_use_direct)"
+  elif [[ $OUT_ENABLED == yes ]]; then
+    menu_item act cdn_use_shared "$(t cdn_use_shared)"
+  fi
+  menu_section "$(t m_sec_maint)"
+  menu_item act do_update_cdn "$(t cdn_update)"
+  menu_item danger do_install_cdn "$(t cdn_reinstall)"
+  menu_item danger do_uninstall_cdn "$(t cdn_uninstall)"
+}
+menu_cdn_mgr() { need_cdn_installed && require_manageable || return 1; menu_loop build_cdn_mgr cdn_manage; }
+
 build_out_hub() {
   any_installed || return 1
   if ss_installed; then
@@ -4312,10 +5011,13 @@ build_main() {
       menu_section "$(t m_sec_common)"
       menu_item act show_share "$(t m_share)"
       menu_item act show_status "$(t m_status)"
-      if hy_installed && sb_needed && sb_core_present; then
+      if { hy_installed && sb_needed && sb_core_present; } ||
+         { cdn_installed && { hy_installed || sb_needed; }; }; then
         menu_item sub menu_logs "$(t m_logs_sub)"
       elif hy_installed; then
         menu_item act show_hy_logs "$(t m_logs)"
+      elif cdn_installed; then
+        menu_item act show_cdn_logs "$(t cdn_logs)"
       else
         menu_item act show_sb_logs "$(t m_logs)"
       fi
@@ -4336,12 +5038,23 @@ build_main() {
         fi
         menu_item sub menu_out_hub "$(t m_out_hub)   ($(t current): $(out_hub_label))"
       fi
+      if cdn_installed; then
+        menu_item sub menu_cdn_mgr "$(t cdn_manage)"
+      else
+        menu_item act do_install_cdn "$(t cdn_install)"
+      fi
       menu_item act bbr_toggle "$(t m_bbr "$(bbr_cc)")"
 
       menu_section "$(t m_sec_maint)"
       menu_item act self_update "$(t m_selfupdate)"
       menu_item act show_changelog "$(t m_changelog)"
-      if ((pure_ss)); then
+      if cdn_installed && { hy_installed || sb_needed; }; then
+        menu_item sub menu_updates "$(t m_update_sub)"
+        menu_item danger do_uninstall_all "$(t m_uninstall_all)"
+      elif cdn_installed; then
+        menu_item act do_update_cdn "$(t cdn_update)"
+        menu_item danger do_uninstall_cdn "$(t cdn_uninstall)"
+      elif ((pure_ss)); then
         menu_item act do_update_sb "$(t m_update_sb)"
         menu_item danger do_uninstall_ss "$(t m_uninstall_ss)"
       elif hy_installed && sb_needed && sb_core_present; then
@@ -4368,6 +5081,7 @@ build_main() {
       menu_item act do_install_hy "$(t m_inst_hy)"
       menu_item act do_install_vl "$(t m_inst_vl)"
       menu_item act do_install_ss "$(t m_inst_landing)"
+      menu_item act do_install_cdn "$(t cdn_install)"
       menu_item act self_update "$(t m_selfupdate)"
       menu_item danger do_uninstall_all "$(t m_uninstall_all)"
       ;;
@@ -4376,6 +5090,7 @@ build_main() {
       menu_item act do_install_hy "$(t m_inst_hy)"
       menu_item act do_install_vl "$(t m_inst_vl)"
       menu_item act do_install_ss "$(t m_inst_landing)"
+      menu_item act do_install_cdn "$(t cdn_install)"
       menu_item act self_update "$(t m_selfupdate)"
       ;;
   esac
@@ -4394,21 +5109,23 @@ main_menu() {
 # ---------------------------------------------------------------------------
 usage() {
   cat <<EOF
-nodectl.sh v$SCRIPT_VERSION - Hysteria2, VLESS-REALITY & SS-2022 Landing node manager
+nodectl.sh v$SCRIPT_VERSION - Hysteria2, VLESS-REALITY, Cloudflare XHTTP & SS-2022 node manager
 
 Usage: nodectl [command] [target] [options]
 
 Commands:
   menu                              Interactive menu (default)
-  install [both|hy2|vless|landing]  Install proxy protocol(s) or SS-2022 landing server
+  install [both|hy2|vless|landing|cdn]    Install node(s)
   outbound [status|set|clear]       Configure relay outbound to a remote SS-2022 landing server
-  link [all|hy2|vless|landing]      Show node share link(s)
+  cdn [status|check|egress direct|egress shared]
+                                    Show CDN status, test via Cloudflare, or select its egress
+  link [all|hy2|vless|landing|cdn]  Show node share link(s)
   status                            Show service status and listening sockets
-  update [all|hy2|vless|landing]    Update protocol core(s)
+  update [all|hy2|vless|landing|cdn] Update protocol core(s)
   self-update                       Update this management script (keeps node configs)
   changelog                         Show version changelog
   bbr [on|off|status]               Kernel TCP BBR (accelerates VLESS/SS-2022 TCP & outbound)
-  uninstall [all|hy2|vless|landing] Remove protocol(s) and configurations
+  uninstall [all|hy2|vless|landing|cdn] Remove node(s) and configurations
 
 Common Options:
   --lang en|zh              UI language (default: en, or env NODECTL_LANG)
@@ -4438,6 +5155,13 @@ VLESS-REALITY Options:
   --addr HOST               Custom client endpoint host/IP (external / landing mode)
   --vless-name NAME         VLESS node name shown in clients
 
+Cloudflare CDN Options (XHTTP packet-up, HTTP/2):
+  --cdn-domain DOMAIN       Cloudflare proxied hostname; client uses TCP 443
+  --cdn-origin-port PORT    Xray origin TCP port (default: 8443)
+  --cdn-cert FILE           Origin certificate in PEM format
+  --cdn-key FILE            Matching unencrypted private key in PEM format
+  --cdn-egress MODE          direct (default) or shared (configured remote SS-2022)
+
 Landing & Outbound Options (Shadowsocks-2022):
   --ss-port PORT            SS-2022 landing listen port (default: random free 20000-55000)
   --ss-password KEY         SS-2022 16-byte Base64 key (default: random)
@@ -4454,7 +5178,7 @@ parse_args() {
         ;;
       install | link | update | uninstall)
         CMD=$1
-        if [[ ${2:-} =~ ^(both|all|hy2|hysteria|hysteria2|vless|reality|landing|ss|ss2022)$ ]]; then
+        if [[ ${2:-} =~ ^(both|all|hy2|hysteria|hysteria2|vless|reality|landing|ss|ss2022|cdn)$ ]]; then
           TARGET=$2; shift
         fi
         ;;
@@ -4464,13 +5188,26 @@ parse_args() {
           OUT_ACTION=$2; shift
         fi
         ;;
+      cdn)
+        CMD=cdn
+        case ${2:-} in
+          status | check) CDN_ACTION=$2; shift ;;
+          egress)
+            case ${3:-} in
+              direct | shared) CDN_ACTION=$3; shift 2 ;;
+              *) die "$(t unknown_arg "${3:-cdn egress}")" ;;
+            esac
+            ;;
+        esac
+        ;;
       bbr)
         CMD=bbr
         if [[ ${2:-} == on || ${2:-} == off || ${2:-} == status ]]; then BBR_ACTION=$2; shift; fi
         ;;
       --lang | --domain | --port | --hy2-port | --vless-port | --ss-port | --masq | --email | \
       --password | --ss-password | --name | --hy2-name | --vless-name | --ss-name | \
-      --up | --down | --bw-mode | --sni | --vless-masq | --uuid | --fp | --addr | --ss-link)
+      --up | --down | --bw-mode | --sni | --vless-masq | --uuid | --fp | --addr | --ss-link | \
+      --cdn-domain | --cdn-origin-port | --cdn-cert | --cdn-key | --cdn-egress)
         [[ $# -ge 2 ]] || die "$(t missing_val "$1")"
         case $1 in
           --lang) UI_LANG=$2; LANG_SET=1 ;;
@@ -4496,6 +5233,11 @@ parse_args() {
           --fp) OPT_FP=$2 ;;
           --addr) OPT_ADDR=$2 ;;
           --ss-link) OPT_SS_LINK=$2 ;;
+          --cdn-domain) OPT_CDN_DOMAIN=$2 ;;
+          --cdn-origin-port) OPT_CDN_PORT=$2 ;;
+          --cdn-cert) OPT_CDN_CERT=$2 ;;
+          --cdn-key) OPT_CDN_KEY=$2 ;;
+          --cdn-egress) OPT_CDN_EGRESS=$2 ;;
         esac
         shift
         ;;
@@ -4514,8 +5256,10 @@ main() {
   if [[ -z $LANG_SET && -t 0 ]] && ((!ASSUME_YES)) && [[ $CMD == menu || $CMD == install ]]; then
     choose_language
   fi
+  lock_state || return 1
   load_state
   adopt_installation
+  if [[ $CMD == menu || $CMD == self-update ]]; then unlock_state; fi
   case $CMD in
     menu) main_menu ;;
     self-update) if ((ASSUME_YES)); then self_update --yes; else self_update; fi ;;
@@ -4528,11 +5272,19 @@ main() {
         *) do_outbound_status ;;
       esac
       ;;
+    cdn)
+      case $CDN_ACTION in
+        check) check_cdn_connection ;;
+        direct | shared) set_cdn_egress "$CDN_ACTION" ;;
+        *) show_cdn_status ;;
+      esac
+      ;;
     link)
       case ${TARGET,,} in
         hy2 | hysteria | hysteria2) show_share hy2 ;;
         vless | reality) show_share vless ;;
         landing | ss | ss2022) show_share landing ;;
+        cdn) show_share cdn ;;
         *) show_share all ;;
       esac
       ;;
@@ -4541,6 +5293,7 @@ main() {
       case ${TARGET,,} in
         hy2 | hysteria | hysteria2) do_update_hy ;;
         vless | reality | landing | ss | ss2022) do_update_sb ;;
+        cdn) do_update_cdn ;;
         *) do_update_all ;;
       esac
       ;;
