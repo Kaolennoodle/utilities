@@ -24,7 +24,7 @@
 
 ## nodectl.sh
 
-[scripts/nodectl.sh](scripts/nodectl.sh) 由原 `hy2.sh` 演进升级而来（当前 v2.2.0），面向 Ubuntu 26.04 LTS，以 root 运行。支持部署 **Hysteria2**、**VLESS + XTLS-Vision + REALITY**、**Cloudflare CDN（VLESS + XHTTP）** 和 **Shadowsocks-2022 落地机**，提供交互菜单、节点分享链接、内核 TCP BBR、服务更新、配置回滚及卸载。
+[scripts/nodectl.sh](scripts/nodectl.sh) 由原 `hy2.sh` 演进升级而来（当前 v2.3.0），面向 Ubuntu 26.04 LTS，以 root 运行。支持部署 **Hysteria2**、**VLESS + XTLS-Vision + REALITY**、**Cloudflare CDN（VLESS + XHTTP）** 和 **Shadowsocks-2022 落地机**，提供交互菜单、节点分享链接、内核 TCP BBR、服务更新、配置回滚及卸载。
 
 - **运行方式与快捷指令**：管道运行时菜单从当前终端读取输入，参数放在 `bash -s --` 之后。安装后自动写入 `/usr/local/bin/nodectl` 快捷指令，之后直接输入 `nodectl` 即可打开管理菜单。
 - **直连节点与落地机部署（无需 Nginx）**：
@@ -54,7 +54,26 @@
 
 ### Cloudflare CDN 节点
 
-客户端通过 `cdn.example.com:443` 连接 Cloudflare，由 Cloudflare 以 HTTPS 回源到独立 Xray 服务的 `TCP 8443`。Xray 使用 **VLESS + XHTTP `packet-up` + HTTP/2**，支持 amd64 和 arm64，可单独安装，也能与同机 Hysteria2、REALITY 和本机 SS-2022 落地服务共存。
+两种安装方式都使用独立 Xray，支持 amd64 和 arm64。客户端通过 Cloudflare 的 `TCP 443` 访问 **VLESS + XHTTP `packet-up` + HTTP/2**。
+
+#### 仅输入域名
+
+新安装默认使用此模式。把子域名的 A 或 AAAA 记录指向 VPS、开启橙云，并确保 Cloudflare 能访问源站 TCP `80` 和 `443`，然后运行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Kaolennoodle/utilities/main/scripts/nodectl.sh |
+  sudo bash -s -- --lang zh install cdn --cdn-domain cdn.example.com --yes
+```
+
+脚本用 Certbot 在 `80` 上完成 Let's Encrypt HTTP-01 验证，自动申请、安装和续期证书。Cloudflare 按默认端口用 HTTPS 回源到 `443`，无需填写 PEM 路径、提供 Cloudflare Token 或添加端口改写规则。[Let's Encrypt HTTP-01](https://letsencrypt.org/docs/challenge-types/#http-01-challenge)
+
+若现有 Hysteria2、REALITY 或 SS-2022 服务占用这些端口，脚本会给出停用命令。例如 Hysteria2 占用 `80` 时，执行 `sudo systemctl disable --now hysteria-server.service` 后重试。这个操作保留节点配置。移除此 CDN 节点后，可用对应的 `sudo systemctl enable --now <服务名>` 恢复之前手动停用的服务。
+
+如果 Cloudflare 已有自定义规则，确保 `/.well-known/acme-challenge/` 能通过 HTTP 到达源站 `80`，并确保 CDN 流量通过 HTTPS 到达源站 `443`。旧版 CDN 的 `8443` 回源规则需要在切换时移除。已有部署可用 `--cdn-cert-mode auto` 显式切换，连通性检查失败会恢复原配置。首次安装时，如果本地源站已就绪而 Cloudflare 回源尚未通过，脚本会保留安装，修正回源后可运行 `sudo nodectl cdn check` 复查。
+
+#### 手动导入证书并使用独立回源端口
+
+手动模式默认使用源站 `TCP 8443`，因此可与使用 `443` 的直连节点共存。
 
 1. 在 Cloudflare 新建独立的 CDN 子域名，添加指向 VPS 的 A 记录并开启代理（橙云）。仅当 VPS 也能通过 IPv6 回源时添加 AAAA 记录。Hysteria2 和 REALITY 的直连域名应使用仅 DNS（灰云）。
 2. 在 Cloudflare 为 CDN 子域名启用 `Full (strict)` 和 HTTP/2 回源，添加按该域名匹配的 Origin Rule，将目标端口改为 `8443`。端口改写支持免费套餐。若已对全站启用缓存规则，为 CDN 子域名设置绕过缓存。[回源规则](https://developers.cloudflare.com/rules/origin-rules/) · [HTTP/2 回源](https://developers.cloudflare.com/speed/optimization/protocol/http2-to-origin/)
@@ -79,7 +98,7 @@ sudo nodectl cdn egress shared
 
 `sudo nodectl cdn egress direct` 可切回本机出口。显式清除共享落地时，使用该落地的 CDN 节点也会切回本机出口。远端落地暂时不可达时，共享模式保持所选出口。本机作为 SS-2022 落地服务器时，可以同时运行使用本机出口的 CDN。
 
-`sudo nodectl cdn status` 查看源站服务，`sudo nodectl update cdn` 更新 Xray，`sudo nodectl uninstall cdn` 移除 CDN 节点。卸载后可在 Cloudflare 控制台移除对应 DNS 记录和回源规则。
+`sudo nodectl cdn status` 查看源站服务，`sudo nodectl cdn renew` 手动触发自动模式的续期检查，`sudo nodectl update cdn` 更新 Xray，`sudo nodectl uninstall cdn` 移除 CDN 节点。卸载后可在 Cloudflare 控制台移除对应 DNS 记录和回源规则。
 
 ### 版本与从 `hy2.sh` 平滑升级
 
@@ -89,7 +108,7 @@ sudo nodectl cdn egress shared
   - 升级后可直接在 `nodectl` 菜单中一键加装 VLESS 节点并与现有 Hysteria2 共用 443 端口及伪装站。
 - **自更新与版本保护**：菜单「更新管理脚本」或 `nodectl self-update`。打开菜单时检查一次新版本（超时 3 秒；设置 `NODECTL_NO_UPDATE_CHECK=1` 可关闭）。过旧版本（`< v1.3.1`）仅允许查看链接与卸载；若服务器由更高版本脚本管理，旧脚本拒绝修改以防配置损坏。
 
-已通过 Bash 语法检查、ShellCheck、安装与回滚场景模拟，以及使用官方 Xray 的本地 HTTP/2 双向传输和 SS-2022 出站测试。Cloudflare 回源及 Ubuntu VPS 的服务部署需在实际环境运行 `nodectl cdn check` 验证。
+已通过 Bash 语法检查、ShellCheck、安装、续期与回滚场景模拟，以及使用官方 Xray 的本地 HTTP/2 双向传输和 SS-2022 出站测试。公网签发与 Cloudflare 回源需在 VPS 上验证。
 
 ## ssh-manager.sh
 

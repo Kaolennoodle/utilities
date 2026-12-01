@@ -18,12 +18,12 @@
 #   bash nodectl.sh install hy2     --domain hy.example.com --masq https://www.example.com --yes
 #   bash nodectl.sh install vless   --sni www.apple.com --yes
 #   bash nodectl.sh install landing [--port 38492] [--yes]
-#   bash nodectl.sh install cdn --cdn-domain cdn.example.com --cdn-cert origin.pem --cdn-key origin.key --yes
+#   bash nodectl.sh install cdn --cdn-domain cdn.example.com --yes
 #   nodectl outbound [set --ss-link ss://... | clear | status]
 #   nodectl link | status | update | self-update | changelog | bbr [on|off|status] | uninstall
 #
 
-SCRIPT_VERSION="2.2.0"
+SCRIPT_VERSION="2.3.0"
 # Oldest installation version (including legacy hy2.sh) this script can adopt in place.
 MIN_UPGRADE_VERSION="1.3.1"
 SCRIPT_URL="https://raw.githubusercontent.com/Kaolennoodle/utilities/main/scripts/nodectl.sh"
@@ -71,6 +71,11 @@ CDN_BIN=/usr/local/lib/nodectl/xray
 CDN_SERVICE=nodectl-cdn.service
 CDN_UNIT=/etc/systemd/system/$CDN_SERVICE
 CDN_USER=nodectl-cdn
+CDN_ACME_DIR=/var/lib/nodectl-cdn-acme
+CDN_ACME_SERVICE=nodectl-cdn-acme.service
+CDN_ACME_TIMER=nodectl-cdn-acme.timer
+CDN_ACME_UNIT=/etc/systemd/system/$CDN_ACME_SERVICE
+CDN_ACME_TIMER_UNIT=/etc/systemd/system/$CDN_ACME_TIMER
 XRAY_RELEASES=https://api.github.com/repos/XTLS/Xray-core/releases/latest
 
 # Kernel TCP BBR paths
@@ -106,7 +111,7 @@ OUT_SERVER="" OUT_PORT=0 OUT_METHOD="2022-blake3-aes-128-gcm" OUT_PASSWORD="" OU
 HY_SOCKS_PORT=18080
 
 # Persisted state: Cloudflare VLESS + XHTTP inbound
-CDN_ENABLED=no CDN_DOMAIN="" CDN_PORT=8443 CDN_UUID="" CDN_PATH="" CDN_EGRESS=direct
+CDN_ENABLED=no CDN_DOMAIN="" CDN_PORT=8443 CDN_UUID="" CDN_PATH="" CDN_EGRESS=direct CDN_CERT_MODE=manual
 
 # Runtime / CLI variables
 INSTALLED_VERSION="" REMOTE_VERSION=""
@@ -124,6 +129,7 @@ OPT_UP="" OPT_DOWN="" OPT_BW_MODE=""
 OPT_SNI="" OPT_VL_MASQ="" OPT_UUID="" OPT_FP="" OPT_ADDR=""
 OPT_SS_LINK=""
 OPT_CDN_DOMAIN="" OPT_CDN_PORT="" OPT_CDN_CERT="" OPT_CDN_KEY="" OPT_CDN_EGRESS=""
+OPT_CDN_CERT_MODE=""
 CDN_CERT_SOURCE="" CDN_KEY_SOURCE=""
 PARSED_SS_HOST="" PARSED_SS_PORT="" PARSED_SS_METHOD="" PARSED_SS_PASS="" PARSED_SS_NAME=""
 
@@ -495,6 +501,9 @@ M_EN=(
   [lock_busy]="Another nodectl operation is running. Try again when it finishes."
   [cdn_label]="Cloudflare CDN"
   [cdn_install]="Install Cloudflare CDN (VLESS + XHTTP)"
+  [cdn_install_auto]="Install CDN with a Cloudflare hostname"
+  [cdn_install_manual]="Install CDN with existing PEM files"
+  [cdn_install_choice]="Install Cloudflare CDN"
   [cdn_manage]="Manage Cloudflare CDN"
   [cdn_reinstall]="Reconfigure CDN domain, port or certificate"
   [cdn_update]="Update CDN Xray core"
@@ -533,6 +542,20 @@ M_EN=(
   [cdn_shared_required]="Configure a remote landing first with 'nodectl outbound set'."
   [cdn_clear_ask]="Clearing the remote landing will switch affected nodes, including CDN, to local egress. Continue?"
   [cdn_out_changed]="The CDN node will use the updated SS-2022 landing."
+  [cdn_auto_mode]="Automatic Let's Encrypt certificate (HTTP-01 on TCP 80)"
+  [cdn_auto_ports]="Automatic CDN uses origin TCP 443. To choose another port, use manual certificate mode."
+  [cdn_auto_opts]="Automatic certificate mode accepts a proxied hostname. Omit PEM options or select manual certificate mode."
+  [cdn_auto_blocked]="The automatic CDN node reserves TCP 80 and 443. Remove the CDN node before starting a conflicting configuration."
+  [cdn_auto_stop_hint]="Pause the conflicting service with 'sudo systemctl disable --now %s', then retry. Its node configuration will be retained."
+  [cdn_acme_issue]="Requesting or reusing a Let's Encrypt certificate for %s."
+  [cdn_acme_failed]="Certificate issuance failed. Allow Cloudflare to reach origin TCP 80, and check redirects, access rules and origin overrides for /.well-known/acme-challenge/."
+  [cdn_acme_timer_failed]="Could not enable the CDN certificate renewal timer."
+  [cdn_acme_renew]="Check and renew the CDN origin certificate"
+  [cdn_acme_updated]="The renewed CDN certificate is active."
+  [cdn_auto_guide]="Keep Cloudflare proxying %s to this VPS. Allow TCP 443 for HTTPS and TCP 80 for certificate renewal."
+  [cdn_auto_proxy]="The hostname %s did not respond through Cloudflare. Point its proxied DNS record to this VPS and retry."
+  [cdn_auto_check_failed]="Check that Cloudflare uses HTTPS to origin TCP 443, then retry the installation."
+  [cdn_auto_edge_pending]="The origin is ready. After Cloudflare starts using HTTPS to origin TCP 443, run 'nodectl cdn check' again."
   [out_set_title]="Configure remote SS-2022 landing server"
   [out_input_mode1]="Paste ss:// link exported by landing server (recommended)"
   [out_input_mode2]="Enter server, port and key manually"
@@ -921,6 +944,9 @@ M_ZH=(
   [lock_busy]="另一个 nodectl 操作正在运行，请在操作完成后重试。"
   [cdn_label]="Cloudflare CDN"
   [cdn_install]="安装 Cloudflare CDN（VLESS + XHTTP）"
+  [cdn_install_auto]="仅输入域名，自动申请证书"
+  [cdn_install_manual]="导入已有 PEM 证书"
+  [cdn_install_choice]="安装 Cloudflare CDN"
   [cdn_manage]="管理 Cloudflare CDN"
   [cdn_reinstall]="重新配置 CDN 域名、端口或证书"
   [cdn_update]="更新 CDN 的 Xray 内核"
@@ -959,6 +985,20 @@ M_ZH=(
   [cdn_shared_required]="请先用 nodectl outbound set 配置远端落地机。"
   [cdn_clear_ask]="清除远端落地将让相关节点（含 CDN）改用本机出口，是否继续？"
   [cdn_out_changed]="CDN 节点将使用更新后的 SS-2022 落地机。"
+  [cdn_auto_mode]="自动申请 Let's Encrypt 证书（HTTP-01 验证使用 TCP 80）"
+  [cdn_auto_ports]="自动模式固定使用源站 TCP 443；如需其他回源端口，请选择手动证书模式。"
+  [cdn_auto_opts]="自动模式只需代理域名。请省略 PEM 参数，或选择手动证书模式。"
+  [cdn_auto_blocked]="自动模式的 CDN 节点预留 TCP 80 和 443。请先移除 CDN 节点，再启动有冲突的配置。"
+  [cdn_auto_stop_hint]="请运行 sudo systemctl disable --now %s 停用冲突服务，再重试。节点配置会保留。"
+  [cdn_acme_issue]="正在申请或复用 %s 的 Let's Encrypt 证书。"
+  [cdn_acme_failed]="证书申请失败。请允许 Cloudflare 访问源站 TCP 80，并检查 /.well-known/acme-challenge/ 是否被重定向、访问规则或回源规则拦截。"
+  [cdn_acme_timer_failed]="无法启用 CDN 证书自动续期定时器。"
+  [cdn_acme_renew]="检查并续期 CDN 回源证书"
+  [cdn_acme_updated]="已加载续期后的 CDN 证书。"
+  [cdn_auto_guide]="请保持 %s 指向本 VPS 并开启代理，放行 HTTPS 所需的 TCP 443 和证书续期所需的 TCP 80。"
+  [cdn_auto_proxy]="域名 %s 未返回 Cloudflare 代理响应。请确认该域名的橙云 DNS 记录已指向本 VPS，再重试。"
+  [cdn_auto_check_failed]="请确认 Cloudflare 通过 HTTPS 回源到 TCP 443，再重试安装。"
+  [cdn_auto_edge_pending]="源站已经就绪。请确认 Cloudflare 通过 HTTPS 回源到 TCP 443，再运行 nodectl cdn check。"
   [out_set_title]="配置远端 Shadowsocks-2022 落地机"
   [out_input_mode1]="直接粘贴落地机生成的 ss:// 链接（推荐）"
   [out_input_mode2]="手动输入落地机地址、端口与密钥"
@@ -1062,6 +1102,7 @@ show_changelog() {
       fi
       echo
     fi
+    echo "  v2.3.0 增加仅输入域名的 CDN 安装方式，自动签发和续期回源证书。"
     echo "  v2.2.0 新增 Cloudflare CDN 节点：独立 Xray 运行 VLESS + XHTTP（HTTP/2），支持复用远端 SS-2022 出站。"
     echo
     echo "  v2.1.0 更新内容："
@@ -1084,6 +1125,7 @@ show_changelog() {
       fi
       echo
     fi
+    echo "  v2.3.0 installs CDN nodes from a hostname and manages origin certificate issuance and renewal."
     echo "  v2.2.0 adds a Cloudflare CDN node with VLESS + XHTTP over HTTP/2 and optional shared SS-2022 egress."
     echo
     echo "  v2.1.0 Highlights:"
@@ -1514,6 +1556,7 @@ save_state() {
       printf 'CDN_UUID=%q\n' "$CDN_UUID"
       printf 'CDN_PATH=%q\n' "$CDN_PATH"
       printf 'CDN_EGRESS=%q\n' "$CDN_EGRESS"
+      printf 'CDN_CERT_MODE=%q\n' "$CDN_CERT_MODE"
     } >"$tmp" && mv -f "$tmp" "$STATE_FILE"
   )
 }
@@ -1541,6 +1584,7 @@ normalize_loaded_state() {
   [[ $CDN_ENABLED == yes ]] || CDN_ENABLED=no
   [[ $CDN_PORT =~ ^[1-9][0-9]{0,4}$ ]] && valid_ss_port "$CDN_PORT" || CDN_PORT=8443
   [[ $CDN_EGRESS == shared && $OUT_ENABLED == yes ]] || CDN_EGRESS=direct
+  [[ $CDN_CERT_MODE == auto && $CDN_PORT == 443 ]] || CDN_CERT_MODE=manual
 }
 
 load_legacy_hy2_vars() {
@@ -1568,7 +1612,7 @@ load_state() {
   INSTALLED_VERSION=""
   HY_ENABLED="no" VL_ENABLED="no" SS_ENABLED="no" OUT_ENABLED="no"
   HY_PORT=443 HY_LOCAL_PORT=18443 VL_PORT=443 SS_PORT=0 OUT_PORT=0 HY_SOCKS_PORT=18080
-  CDN_ENABLED=no CDN_DOMAIN="" CDN_PORT=8443 CDN_UUID="" CDN_PATH="" CDN_EGRESS=direct
+  CDN_ENABLED=no CDN_DOMAIN="" CDN_PORT=8443 CDN_UUID="" CDN_PATH="" CDN_EGRESS=direct CDN_CERT_MODE=manual
   if [[ -f $STATE_FILE ]]; then
     # shellcheck disable=SC1090
     . "$STATE_FILE"
@@ -1747,14 +1791,61 @@ port_users_except() {
   local proto=$1 port=$2 excl=${3:-} out
   out=$(ss -H -"$proto"lnp "sport = :$port" 2>/dev/null)
   [[ -n $excl ]] && out=$(grep -Ev "$excl" <<<"$out")
-  if [[ -z $out && $proto == t && $CDN_ENABLED == yes && $port == "$CDN_PORT" && ${4:-} != cdn ]]; then
+  if [[ -z $out && $proto == t && $CDN_ENABLED == yes && ${4:-} != cdn ]] &&
+    [[ $port == "$CDN_PORT" || ($CDN_CERT_MODE == auto && $port == 80) ]]; then
     out=$(t cdn_label)
   fi
   printf '%s' "$out"
 }
 
+cdn_sb_overlaps() {
+  [[ ($VL_ENABLED == yes && ($VL_PORT == 443 || ($VL_ADDR_MODE == custom && ${VL_CUSTOM_ADDR,,} == "$CDN_DOMAIN"))) ||
+     ($SS_ENABLED == yes && $SS_PORT == 443) ]]
+}
+
+require_direct_service_ports() {
+  [[ $CDN_ENABLED == yes && $CDN_CERT_MODE == auto ]] || return 0
+  case $1 in
+    hy) ;;
+    sb) cdn_sb_overlaps || return 0 ;;
+    both) [[ $HY_ENABLED == yes ]] || cdn_sb_overlaps || return 0 ;;
+    *) return 0 ;;
+  esac
+  err "$(t cdn_auto_blocked)"
+  return 1
+}
+
+cdn_socket_owners() {
+  local pid exclude=""
+  pid=$(systemctl show -p MainPID --value "$CDN_SERVICE" 2>/dev/null)
+  [[ $pid =~ ^[1-9][0-9]*$ ]] && exclude="pid=$pid,"
+  port_users_except t "$1" "$exclude" cdn
+}
+
+check_cdn_auto_ports() {
+  local port owner busy=0
+  if [[ $HY_ENABLED == yes ]] &&
+    { systemctl is-active --quiet "$HY_SERVICE" || systemctl is-enabled --quiet "$HY_SERVICE"; }; then
+    warn "$(t cdn_auto_stop_hint "$HY_SERVICE")"
+    busy=1
+  fi
+  if cdn_sb_overlaps &&
+    { systemctl is-active --quiet "$SB_SERVICE" || systemctl is-enabled --quiet "$SB_SERVICE"; }; then
+    warn "$(t cdn_auto_stop_hint "$SB_SERVICE")"
+    busy=1
+  fi
+  for port in 80 443; do
+    owner=$(cdn_socket_owners "$port")
+    if [[ -n $owner ]]; then
+      err "$(t cdn_conflict "$port" "$owner")"
+      busy=1
+    fi
+  done
+  ((busy == 0))
+}
+
 cdn_port_owner() {
-  local port=$1 https pid exclude=""
+  local port=$1 https
   https=$(hy_effective_listen_https)
   if [[ $port == 80 && $HY_ENABLED == yes ]] || [[ $https == *":$port" ]]; then
     printf '%s' Hysteria2
@@ -1765,9 +1856,7 @@ cdn_port_owner() {
   elif [[ $HY_ENABLED == yes && $OUT_ENABLED == yes && $port == "$HY_SOCKS_PORT" ]]; then
     printf '%s' 'sing-box SOCKS5'
   else
-    pid=$(systemctl show -p MainPID --value "$CDN_SERVICE" 2>/dev/null)
-    [[ $pid =~ ^[1-9][0-9]*$ ]] && exclude="pid=$pid,"
-    port_users_except t "$port" "$exclude" cdn
+    cdn_socket_owners "$port"
   fi
 }
 
@@ -1812,7 +1901,7 @@ validate_cdn_cert() {
 }
 
 collect_cdn_config() {
-  local domain=$OPT_CDN_DOMAIN
+  local domain=${OPT_CDN_DOMAIN:-$OPT_DOMAIN}
   CDN_CERT_SOURCE=$OPT_CDN_CERT CDN_KEY_SOURCE=$OPT_CDN_KEY
   if [[ -z $domain ]]; then
     if ((ASSUME_YES)); then domain=$CDN_DOMAIN; else
@@ -1821,14 +1910,24 @@ collect_cdn_config() {
   fi
   domain=${domain,,}
   valid_domain "$domain" || { err "$(t bad_domain)"; return 1; }
-  if [[ ( $HY_ENABLED == yes && $domain == "$HY_DOMAIN" ) ||
-        ( $VL_ENABLED == yes && $VL_ADDR_MODE == custom && $domain == "${VL_CUSTOM_ADDR,,}" ) ]]; then
+  if [[ $CDN_CERT_MODE == manual ]] && [[ ($HY_ENABLED == yes && $domain == "$HY_DOMAIN") ||
+    ($VL_ENABLED == yes && $VL_ADDR_MODE == custom && $domain == "${VL_CUSTOM_ADDR,,}") ]]; then
     err "$(t cdn_dupe_domain)"
     return 1
   fi
   CDN_DOMAIN=$domain
-  collect_cdn_port || return 1
+  if [[ $CDN_CERT_MODE == auto ]]; then
+    CDN_PORT=443
+    check_cdn_auto_ports || return 1
+  else
+    collect_cdn_port && collect_cdn_pem || return 1
+  fi
+  CDN_UUID=${CDN_UUID:-$(gen_uuid)}
+  CDN_PATH=${CDN_PATH:-/$(openssl rand -hex 16)}
+  [[ -n $CDN_UUID && $CDN_PATH != / ]]
+}
 
+collect_cdn_pem() {
   if [[ -z $CDN_CERT_SOURCE ]]; then
     if ((ASSUME_YES)); then CDN_CERT_SOURCE=$CDN_CERT; else
       local old_cert="" old_key=""
@@ -1847,9 +1946,6 @@ collect_cdn_config() {
     err "$(t cdn_cert_invalid "$CDN_DOMAIN")"
     return 1
   fi
-  CDN_UUID=${CDN_UUID:-$(gen_uuid)}
-  CDN_PATH=${CDN_PATH:-/$(openssl rand -hex 16)}
-  [[ -n $CDN_UUID && $CDN_PATH != / ]]
 }
 
 check_port80() {
@@ -2725,6 +2821,73 @@ EOF
   fi
 }
 
+run_cdn_certbot() {
+  install -d -m 700 "$CDN_ACME_DIR" || return 1
+  certbot --config-dir "$CDN_ACME_DIR/config" --work-dir "$CDN_ACME_DIR/work" \
+    --logs-dir "$CDN_ACME_DIR/log" "$@"
+}
+
+use_cdn_acme_files() {
+  local live=$CDN_ACME_DIR/config/live/$CDN_DOMAIN
+  CDN_CERT_SOURCE=$live/fullchain.pem
+  CDN_KEY_SOURCE=$live/privkey.pem
+  if ! validate_cdn_cert "$CDN_CERT_SOURCE" "$CDN_KEY_SOURCE"; then
+    err "$(t cdn_cert_invalid "$CDN_DOMAIN")"
+    return 1
+  fi
+}
+
+issue_cdn_certificate() {
+  local headers
+  if ! { headers=$(curl --noproxy '*' -fsS -D - -o /dev/null --max-time 15 "https://$CDN_DOMAIN/cdn-cgi/trace") &&
+    grep -qi '^cf-ray:' <<<"$headers"; }; then
+    err "$(t cdn_auto_proxy "$CDN_DOMAIN")"
+    return 1
+  fi
+  info "$(t cdn_acme_issue "$CDN_DOMAIN")"
+  if ! run_cdn_certbot certonly --non-interactive --standalone --preferred-challenges http-01 \
+    --agree-tos --keep-until-expiring \
+    --cert-name "$CDN_DOMAIN" -d "$CDN_DOMAIN"; then
+    err "$(t cdn_acme_failed)"
+    return 1
+  fi
+  use_cdn_acme_files
+}
+
+enable_cdn_acme_timer() {
+  cat >"$CDN_ACME_UNIT" <<EOF || return 1
+[Unit]
+Description=Renew the nodectl CDN Let's Encrypt certificate
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$SHORTCUT cdn renew
+EOF
+  cat >"$CDN_ACME_TIMER_UNIT" <<EOF || return 1
+[Unit]
+Description=Check the nodectl CDN certificate daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=45m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload && systemctl enable --now "$CDN_ACME_TIMER"
+}
+
+remove_cdn_acme_timer() {
+  [[ -f $CDN_ACME_UNIT || -f $CDN_ACME_TIMER_UNIT ]] || return 0
+  if [[ -f $CDN_ACME_TIMER_UNIT ]]; then
+    systemctl disable --now "$CDN_ACME_TIMER" || return 1
+  fi
+  rm -f "$CDN_ACME_UNIT" "$CDN_ACME_TIMER_UNIT" && systemctl daemon-reload
+}
+
 render_cdn_config() {
   printf '%s\n' "$CDN_PORT" "$CDN_UUID" "$CDN_PATH" "$CDN_EGRESS" \
     "$OUT_SERVER" "$OUT_PORT" "$OUT_METHOD" "$OUT_PASSWORD" "$1" "$2" |
@@ -3150,6 +3313,7 @@ warn_firewall() {
 
 # ---- Service startup & verification ---------------------------------------
 restart_and_verify_hy() {
+  require_direct_service_ports hy || return 1
   local since state logs i
   since=$(date '+%Y-%m-%d %H:%M:%S')
   systemctl daemon-reload
@@ -3189,6 +3353,7 @@ sb_listeners_ready() {
 }
 
 restart_and_verify_sb() {
+  require_direct_service_ports sb || return 1
   local since state logs i
   since=$(date '+%Y-%m-%d %H:%M:%S')
   sync_sb_systemd_dropin
@@ -3306,18 +3471,20 @@ rollback_apply() {
   return 1
 }
 
-# apply_changes <hy|sb|vl|both|cdn> [--cdn] [--firewall] [--quiet-share]
+# apply_changes <hy|sb|vl|both|cdn> [--cdn] [--check-cdn-edge] [--firewall] [--quiet-share]
 # Automatically orders service restarts when public TCP ports hand off between HY2 and sing-box.
 apply_changes() {
-  local scope=${1:-both} fw_hint=0 quiet_share=0 with_cdn=0 cdn_was_active=0 ok=1 a cdn_write_rc=0
+  local scope=${1:-both} fw_hint=0 quiet_share=0 with_cdn=0 check_edge=0 cdn_was_active=0 ok=1 a cdn_write_rc=0
   shift || true
   for a in "$@"; do
     [[ $a == --firewall ]] && fw_hint=1
     [[ $a == --quiet-share ]] && quiet_share=1
     [[ $a == --cdn ]] && with_cdn=1
+    [[ $a == --check-cdn-edge ]] && check_edge=1
   done
   [[ $scope == vl ]] && scope=sb
   [[ $scope == cdn ]] && with_cdn=1
+  require_direct_service_ports "$scope" || return 1
 
   if ((with_cdn)); then
     systemctl is-active --quiet "$CDN_SERVICE" && cdn_was_active=1
@@ -3361,6 +3528,10 @@ apply_changes() {
 
   if ((ok && with_cdn)); then
     restart_and_verify_cdn && systemctl enable "$CDN_SERVICE" >/dev/null 2>&1 || ok=0
+  fi
+  if ((ok && check_edge)) && ! check_cdn_connection; then
+    err "$(t cdn_auto_check_failed)"
+    ok=0
   fi
   if ((ok)) && save_state; then
     ((fw_hint)) && warn_firewall
@@ -3408,7 +3579,11 @@ detect_installed_version() {
 version_state() {
   local v
   if [[ ! -f $STATE_FILE && ! -f $LEGACY_HY_STATE ]]; then
-    if [[ -x $HY_BIN || -d $HY_DIR || -f $SB_CONF || -x $CDN_BIN || -e $CDN_UNIT ]]; then echo partial; else echo none; fi
+    if [[ -x $HY_BIN || -d $HY_DIR || -f $SB_CONF || -x $CDN_BIN || -e $CDN_UNIT || -d $CDN_ACME_DIR ]]; then
+      echo partial
+    else
+      echo none
+    fi
     return
   fi
   if ! hy_core_present && ! sb_core_present && ! cdn_core_present; then
@@ -3841,13 +4016,40 @@ show_cdn_details() {
   printf '  %s: %s:443 (XHTTP packet-up, HTTP/2)\n' "$(t cdn_endpoint)" "$CDN_DOMAIN"
   printf '  %s: TCP %s\n' "$(t cdn_origin)" "$CDN_PORT"
   printf '  %s\n' "$(cdn_egress_label)"
+  if [[ $CDN_CERT_MODE == auto ]]; then printf '  %s\n' "$(t cdn_auto_mode)"; fi
 }
 
 do_install_cdn() {
   require_manageable || return 1
   check_os
   load_state
-  local was_enabled=$CDN_ENABLED confirm_default=y CDN_CERT_SOURCE="" CDN_KEY_SOURCE=""
+  local was_enabled=$CDN_ENABLED previous_mode=$CDN_CERT_MODE requested=${OPT_CDN_CERT_MODE:-${1:-}}
+  local confirm_default=y CDN_CERT_SOURCE="" CDN_KEY_SOURCE=""
+  local -a apply_opts=(--quiet-share)
+  if [[ -z $requested ]]; then
+    if [[ -n $OPT_CDN_CERT$OPT_CDN_KEY$OPT_CDN_PORT$OPT_PORT ]]; then
+      requested=manual
+    elif [[ $was_enabled == yes ]]; then
+      requested=$previous_mode
+    else
+      requested=auto
+    fi
+  fi
+  case $requested in
+    auto)
+      if [[ -n $OPT_CDN_CERT$OPT_CDN_KEY ]]; then err "$(t cdn_auto_opts)"; return 1; fi
+      if [[ -n $OPT_CDN_PORT$OPT_PORT && ${OPT_CDN_PORT:-$OPT_PORT} != 443 ]]; then
+        err "$(t cdn_auto_ports)"
+        return 1
+      fi
+      CDN_CERT_MODE=auto
+      ;;
+    manual)
+      CDN_CERT_MODE=manual
+      if [[ $previous_mode == auto ]]; then CDN_PORT=8443; fi
+      ;;
+    *) err "$(t unknown_arg "$requested")"; return 1 ;;
+  esac
   case $OPT_CDN_EGRESS in
     '') ;;
     direct) CDN_EGRESS=direct ;;
@@ -3857,7 +4059,7 @@ do_install_cdn() {
       ;;
     *) err "$(t unknown_arg "$OPT_CDN_EGRESS")"; return 1 ;;
   esac
-  install_deps jq unzip
+  if [[ $CDN_CERT_MODE == auto ]]; then install_deps jq unzip certbot; else install_deps jq unzip; fi
   collect_cdn_config || { load_state; return 1; }
 
   title "$(t summary_title)"
@@ -3865,22 +4067,65 @@ do_install_cdn() {
   [[ $was_enabled == yes ]] && confirm_default=n
   confirm "$(t proceed)" "$confirm_default" || { load_state; info "$(t aborted)"; return 0; }
 
+  if [[ $CDN_CERT_MODE == auto ]] && ! issue_cdn_certificate; then
+    load_state
+    return 1
+  fi
   if ! { prepare_cdn_service && systemctl daemon-reload; }; then
     [[ $was_enabled != yes ]] && remove_cdn_files
     load_state
     return 1
   fi
+  if [[ $CDN_CERT_MODE == auto ]]; then
+    if ! { install_shortcut && enable_cdn_acme_timer; }; then
+      err "$(t cdn_acme_timer_failed)"
+      if [[ $previous_mode != auto ]]; then remove_cdn_acme_timer; fi
+      if [[ $was_enabled != yes ]]; then remove_cdn_files; fi
+      load_state
+      return 1
+    fi
+    if [[ $was_enabled == yes ]]; then apply_opts+=(--check-cdn-edge); fi
+  fi
   CDN_ENABLED=yes
-  if ! apply_changes cdn --quiet-share; then
+  if ! apply_changes cdn "${apply_opts[@]}"; then
+    if [[ $previous_mode != auto && $requested == auto ]]; then remove_cdn_acme_timer; fi
     [[ $was_enabled != yes ]] && remove_cdn_files
     load_state
     return 1
   fi
-  install_shortcut
-  info "$(t cdn_guide "$CDN_DOMAIN" "$CDN_PORT")"
-  info "$(t fw_cloud "TCP $CDN_PORT (Cloudflare)")"
-  info "$(t cdn_ready)"
+  if [[ $CDN_CERT_MODE == auto ]]; then
+    info "$(t cdn_auto_guide "$CDN_DOMAIN")"
+    if [[ $was_enabled != yes ]] && ! check_cdn_connection; then
+      warn "$(t cdn_auto_edge_pending)"
+      show_share cdn
+      return 1
+    fi
+  else
+    if [[ $previous_mode == auto ]]; then remove_cdn_acme_timer || warn "$(t cdn_acme_timer_failed)"; fi
+    install_shortcut
+    info "$(t cdn_guide "$CDN_DOMAIN" "$CDN_PORT")"
+    info "$(t fw_cloud "TCP $CDN_PORT (Cloudflare)")"
+    info "$(t cdn_ready)"
+  fi
   show_share cdn
+}
+
+do_install_cdn_manual() { do_install_cdn manual; }
+
+renew_cdn_certificate() {
+  if [[ $CDN_ENABLED != yes || $CDN_CERT_MODE != auto ]]; then return 0; fi
+  need_cdn_installed && require_manageable && check_cdn_auto_ports || return 1
+  local CDN_CERT_SOURCE="" CDN_KEY_SOURCE=""
+  if ! run_cdn_certbot renew --non-interactive --cert-name "$CDN_DOMAIN"; then
+    err "$(t cdn_acme_failed)"
+    return 1
+  fi
+  use_cdn_acme_files || return 1
+  if cmp -s "$CDN_CERT_SOURCE" "$CDN_CERT" && cmp -s "$CDN_KEY_SOURCE" "$CDN_KEY"; then
+    info "$(t no_change)"
+    return 0
+  fi
+  apply_changes cdn --quiet-share && info "$(t cdn_acme_updated)"
 }
 
 do_install_dispatch() {
@@ -3888,7 +4133,7 @@ do_install_dispatch() {
   local mode=${TARGET,,} c
   if [[ -z $mode ]]; then
     if ((ASSUME_YES)); then
-      if [[ -n $OPT_CDN_DOMAIN$OPT_CDN_PORT$OPT_CDN_CERT$OPT_CDN_KEY$OPT_CDN_EGRESS ]]; then
+      if [[ -n $OPT_CDN_DOMAIN$OPT_CDN_PORT$OPT_CDN_CERT$OPT_CDN_KEY$OPT_CDN_EGRESS$OPT_CDN_CERT_MODE ]]; then
         mode=cdn
       elif [[ -n $OPT_SS_PORT$OPT_SS_PASSWORD$OPT_SS_NAME ]]; then
         mode=landing
@@ -3932,6 +4177,7 @@ do_install_dispatch() {
 do_update_hy() {
   need_hy_installed || return 1
   require_manageable || return 1
+  require_direct_service_ports hy || return 1
   local old new
   old=$(hy_version)
   info "$(t updating_hy)"
@@ -3946,6 +4192,7 @@ do_update_sb() {
   need_any_installed || return 1
   sb_needed || { err "$(t vl_not_installed)"; return 1; }
   require_manageable || return 1
+  require_direct_service_ports sb || return 1
   local old new
   old=$(sb_version)
   info "$(t updating_sb)"
@@ -3988,8 +4235,8 @@ do_update_all() {
   need_any_installed || return 1
   require_manageable || return 1
   local rc=0
-  if hy_installed; then do_update_hy || rc=1; fi
-  if sb_needed && sb_core_present; then do_update_sb || rc=1; fi
+  if hy_installed && require_direct_service_ports hy 2>/dev/null; then do_update_hy || rc=1; fi
+  if sb_needed && sb_core_present && require_direct_service_ports sb 2>/dev/null; then do_update_sb || rc=1; fi
   if cdn_installed; then do_update_cdn || rc=1; fi
   return $rc
 }
@@ -4025,6 +4272,10 @@ remove_cdn_files() {
   fi
   rm -f "$CDN_BIN" "$CDN_UNIT" && rm -rf "$CDN_DIR" || return 1
   systemctl daemon-reload
+}
+
+remove_cdn_installation() {
+  remove_cdn_acme_timer && remove_cdn_files && rm -rf "$CDN_ACME_DIR"
 }
 
 finalize_full_cleanup() {
@@ -4139,10 +4390,13 @@ do_uninstall_ss() {
 
 do_uninstall_cdn() {
   load_state
-  if [[ $CDN_ENABLED != yes && ! -e $CDN_UNIT && ! -x $CDN_BIN ]]; then err "$(t cdn_missing)"; return 1; fi
+  if [[ $CDN_ENABLED != yes && ! -e $CDN_UNIT && ! -x $CDN_BIN && ! -d $CDN_ACME_DIR ]]; then
+    err "$(t cdn_missing)"
+    return 1
+  fi
   confirm "$(t cdn_remove_ask)" n || { info "$(t aborted)"; return 0; }
-  remove_cdn_files || return 1
-  CDN_ENABLED=no CDN_DOMAIN="" CDN_PORT=8443 CDN_UUID="" CDN_PATH="" CDN_EGRESS=direct
+  remove_cdn_installation || return 1
+  CDN_ENABLED=no CDN_DOMAIN="" CDN_PORT=8443 CDN_UUID="" CDN_PATH="" CDN_EGRESS=direct CDN_CERT_MODE=manual
   info "$(t cdn_removed)"
   if [[ $HY_ENABLED == yes || $VL_ENABLED == yes || $SS_ENABLED == yes ]]; then
     save_state
@@ -4153,15 +4407,15 @@ do_uninstall_cdn() {
 
 do_uninstall_all() {
   load_state
-  if [[ ! -x $HY_BIN && ! -d $HY_DIR && -z $(sb_bin) && ! -d $SB_DIR && ! -e $CDN_UNIT && ! -x $CDN_BIN ]]; then
+  if [[ ! -x $HY_BIN && ! -d $HY_DIR && -z $(sb_bin) && ! -d $SB_DIR && ! -e $CDN_UNIT && ! -x $CDN_BIN && ! -d $CDN_ACME_DIR ]]; then
     err "$(t not_installed)"
     return 1
   fi
   confirm "$(t uninstall_all_confirm)" n || { info "$(t aborted)"; return 0; }
   local ports
   ports=$(required_ports_desc)
-  if [[ -e $CDN_UNIT || -x $CDN_BIN || $CDN_ENABLED == yes ]]; then
-    remove_cdn_files || return 1
+  if [[ -e $CDN_UNIT || -x $CDN_BIN || -d $CDN_ACME_DIR || $CDN_ENABLED == yes ]]; then
+    remove_cdn_installation || return 1
     info "$(t cdn_removed)"
   fi
   [[ -x $HY_BIN || -d $HY_DIR ]] && remove_hy_files
@@ -4219,6 +4473,7 @@ apply_outbound_changes() {
 do_outbound_set() {
   need_any_installed || return 1
   require_manageable || return 1
+  require_direct_service_ports both || return 1
   if [[ $SS_ENABLED == yes ]]; then
     err "$(t out_conflict_ss)"
     return 1
@@ -4260,6 +4515,7 @@ do_outbound_set() {
 do_outbound_clear() {
   need_any_installed || return 1
   require_manageable || return 1
+  require_direct_service_ports both || return 1
   if [[ $OUT_ENABLED != yes ]]; then
     info "$(t out_status_direct)"
     return 0
@@ -4391,7 +4647,7 @@ show_status() {
   fi
   if cdn_installed; then show_cdn_status; fi
   title "$(t listening)"
-  if hy_installed; then
+  if hy_installed && require_direct_service_ports hy 2>/dev/null; then
     ss -H -ulnp "sport = :$HY_PORT" 2>/dev/null
     local lhttps
     lhttps=$(hy_effective_listen_https)
@@ -4401,10 +4657,10 @@ show_status() {
       ss -H -tlnp "sport = :$HY_LOCAL_PORT" 2>/dev/null
     fi
   fi
-  if vl_installed; then
+  if vl_installed && require_direct_service_ports sb 2>/dev/null; then
     ss -H -tlnp "sport = :$VL_PORT" 2>/dev/null
   fi
-  if ss_installed; then
+  if ss_installed && require_direct_service_ports sb 2>/dev/null; then
     ss -H -tlnp "sport = :$SS_PORT" 2>/dev/null
     ss -H -ulnp "sport = :$SS_PORT" 2>/dev/null
   fi
@@ -4830,7 +5086,7 @@ menu_loop() {
       "${MENU_FN[idx]}" || pause
     else
       case ${MENU_FN[idx]} in
-        do_install* | do_uninstall* | do_update* | do_outbound_set | do_outbound_clear | cdn_use_* | \
+        do_install* | do_uninstall* | do_update* | do_outbound_set | do_outbound_clear | cdn_use_* | renew_cdn_certificate | \
         modify_* | toggle_hy_tcp_masq | reset_reality_keys | reissue_cert | \
         restart_and_verify_* | hy_service_stop | vl_service_stop)
           if lock_state; then
@@ -4977,11 +5233,19 @@ build_cdn_mgr() {
     menu_item act cdn_use_shared "$(t cdn_use_shared)"
   fi
   menu_section "$(t m_sec_maint)"
+  if [[ $CDN_CERT_MODE == auto ]]; then menu_item act renew_cdn_certificate "$(t cdn_acme_renew)"; fi
   menu_item act do_update_cdn "$(t cdn_update)"
   menu_item danger do_install_cdn "$(t cdn_reinstall)"
   menu_item danger do_uninstall_cdn "$(t cdn_uninstall)"
 }
 menu_cdn_mgr() { need_cdn_installed && require_manageable || return 1; menu_loop build_cdn_mgr cdn_manage; }
+
+build_cdn_install() {
+  menu_begin
+  menu_item act do_install_cdn "$(t cdn_install_auto)"
+  menu_item act do_install_cdn_manual "$(t cdn_install_manual)"
+}
+menu_cdn_install() { require_manageable || return 1; menu_loop build_cdn_install cdn_install_choice; }
 
 build_out_hub() {
   any_installed || return 1
@@ -5041,7 +5305,7 @@ build_main() {
       if cdn_installed; then
         menu_item sub menu_cdn_mgr "$(t cdn_manage)"
       else
-        menu_item act do_install_cdn "$(t cdn_install)"
+        menu_item sub menu_cdn_install "$(t cdn_install)"
       fi
       menu_item act bbr_toggle "$(t m_bbr "$(bbr_cc)")"
 
@@ -5081,7 +5345,7 @@ build_main() {
       menu_item act do_install_hy "$(t m_inst_hy)"
       menu_item act do_install_vl "$(t m_inst_vl)"
       menu_item act do_install_ss "$(t m_inst_landing)"
-      menu_item act do_install_cdn "$(t cdn_install)"
+      menu_item sub menu_cdn_install "$(t cdn_install)"
       menu_item act self_update "$(t m_selfupdate)"
       menu_item danger do_uninstall_all "$(t m_uninstall_all)"
       ;;
@@ -5090,7 +5354,7 @@ build_main() {
       menu_item act do_install_hy "$(t m_inst_hy)"
       menu_item act do_install_vl "$(t m_inst_vl)"
       menu_item act do_install_ss "$(t m_inst_landing)"
-      menu_item act do_install_cdn "$(t cdn_install)"
+      menu_item sub menu_cdn_install "$(t cdn_install)"
       menu_item act self_update "$(t m_selfupdate)"
       ;;
   esac
@@ -5117,8 +5381,8 @@ Commands:
   menu                              Interactive menu (default)
   install [both|hy2|vless|landing|cdn]    Install node(s)
   outbound [status|set|clear]       Configure relay outbound to a remote SS-2022 landing server
-  cdn [status|check|egress direct|egress shared]
-                                    Show CDN status, test via Cloudflare, or select its egress
+  cdn [status|check|renew|egress direct|egress shared]
+                                    View, test or renew CDN, or select its egress
   link [all|hy2|vless|landing|cdn]  Show node share link(s)
   status                            Show service status and listening sockets
   update [all|hy2|vless|landing|cdn] Update protocol core(s)
@@ -5157,7 +5421,8 @@ VLESS-REALITY Options:
 
 Cloudflare CDN Options (XHTTP packet-up, HTTP/2):
   --cdn-domain DOMAIN       Cloudflare proxied hostname; client uses TCP 443
-  --cdn-origin-port PORT    Xray origin TCP port (default: 8443)
+  --cdn-cert-mode MODE      auto (new installs by hostname) or manual
+  --cdn-origin-port PORT    Manual origin TCP port (default: 8443); auto uses 443
   --cdn-cert FILE           Origin certificate in PEM format
   --cdn-key FILE            Matching unencrypted private key in PEM format
   --cdn-egress MODE          direct (default) or shared (configured remote SS-2022)
@@ -5191,7 +5456,7 @@ parse_args() {
       cdn)
         CMD=cdn
         case ${2:-} in
-          status | check) CDN_ACTION=$2; shift ;;
+          status | check | renew) CDN_ACTION=$2; shift ;;
           egress)
             case ${3:-} in
               direct | shared) CDN_ACTION=$3; shift 2 ;;
@@ -5207,7 +5472,7 @@ parse_args() {
       --lang | --domain | --port | --hy2-port | --vless-port | --ss-port | --masq | --email | \
       --password | --ss-password | --name | --hy2-name | --vless-name | --ss-name | \
       --up | --down | --bw-mode | --sni | --vless-masq | --uuid | --fp | --addr | --ss-link | \
-      --cdn-domain | --cdn-origin-port | --cdn-cert | --cdn-key | --cdn-egress)
+      --cdn-domain | --cdn-cert-mode | --cdn-origin-port | --cdn-cert | --cdn-key | --cdn-egress)
         [[ $# -ge 2 ]] || die "$(t missing_val "$1")"
         case $1 in
           --lang) UI_LANG=$2; LANG_SET=1 ;;
@@ -5234,6 +5499,7 @@ parse_args() {
           --addr) OPT_ADDR=$2 ;;
           --ss-link) OPT_SS_LINK=$2 ;;
           --cdn-domain) OPT_CDN_DOMAIN=$2 ;;
+          --cdn-cert-mode) OPT_CDN_CERT_MODE=$2 ;;
           --cdn-origin-port) OPT_CDN_PORT=$2 ;;
           --cdn-cert) OPT_CDN_CERT=$2 ;;
           --cdn-key) OPT_CDN_KEY=$2 ;;
@@ -5275,6 +5541,7 @@ main() {
     cdn)
       case $CDN_ACTION in
         check) check_cdn_connection ;;
+        renew) renew_cdn_certificate ;;
         direct | shared) set_cdn_egress "$CDN_ACTION" ;;
         *) show_cdn_status ;;
       esac
