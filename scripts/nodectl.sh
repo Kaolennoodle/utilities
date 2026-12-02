@@ -23,7 +23,7 @@
 #   nodectl link | status | update | self-update | changelog | bbr [on|off|status] | uninstall
 #
 
-SCRIPT_VERSION="2.3.0"
+SCRIPT_VERSION="2.3.1"
 # Oldest installation version (including legacy hy2.sh) this script can adopt in place.
 MIN_UPGRADE_VERSION="1.3.1"
 SCRIPT_URL="https://raw.githubusercontent.com/Kaolennoodle/utilities/main/scripts/nodectl.sh"
@@ -335,7 +335,7 @@ M_EN=(
   [updating_hy]="Updating Hysteria2 core ..."
   [updating_sb]="Updating sing-box core ..."
   [update_done]="%s core version: %s -> %s"
-  [uninstall_all_confirm]="This will remove all installed proxy cores (Hysteria2 / VLESS), configs and certificates. Continue?"
+  [uninstall_all_confirm]="Remove nodectl and every managed node, including their configurations and certificates?"
   [uninstall_hy_confirm]="Remove Hysteria2, its configuration and ACME certificates?"
   [uninstall_vl_confirm]="Remove VLESS (sing-box) and its configuration?"
   [hy_uninst_vl_dep]="VLESS is currently reusing Hysteria2's local masquerade. Please set an external REALITY domain for VLESS first:"
@@ -421,7 +421,7 @@ M_EN=(
   [m_update_sub]="Update protocol cores  >"
   [m_update_h]="Update protocol cores"
   [mu_all]="Update all installed cores"
-  [m_uninstall_all]="Uninstall all nodes"
+  [m_uninstall_all]="Remove nodectl and all nodes"
   [m_reinstall_hy]="Reinstall Hysteria2 (overwrites HY2 config)"
   [m_uninstall_hy]="Uninstall Hysteria2"
   [m_reinstall_vl]="Reinstall VLESS (overwrites VLESS config)"
@@ -546,6 +546,9 @@ M_EN=(
   [cdn_auto_ports]="Automatic CDN uses origin TCP 443. To choose another port, use manual certificate mode."
   [cdn_auto_opts]="Automatic certificate mode accepts a proxied hostname. Omit PEM options or select manual certificate mode."
   [cdn_auto_blocked]="The automatic CDN node reserves TCP 80 and 443. Remove the CDN node before starting a conflicting configuration."
+  [cdn_managed_vless]="Managed VLESS-REALITY is listening on TCP 443."
+  [cdn_move_vless]="Move VLESS to TCP %s now? Update the client link and firewall even if CDN installation is cancelled later."
+  [cdn_move_cli]="Use the interactive CDN installer to move VLESS, or change its port in the VLESS menu first."
   [cdn_auto_stop_hint]="Pause the conflicting service with 'sudo systemctl disable --now %s', then retry. Its node configuration will be retained."
   [cdn_acme_issue]="Requesting or reusing a Let's Encrypt certificate for %s."
   [cdn_acme_failed]="Certificate issuance failed. Allow Cloudflare to reach origin TCP 80, and check redirects, access rules and origin overrides for /.well-known/acme-challenge/."
@@ -778,7 +781,7 @@ M_ZH=(
   [updating_hy]="正在更新 Hysteria2 内核……"
   [updating_sb]="正在更新 sing-box 内核……"
   [update_done]="%s 内核版本：%s -> %s"
-  [uninstall_all_confirm]="将删除全部已安装的代理内核（Hysteria2 / VLESS）、配置及证书，是否继续？"
+  [uninstall_all_confirm]="将删除 nodectl、全部受管节点及其配置和证书，是否继续？"
   [uninstall_hy_confirm]="将删除 Hysteria2 及其配置文件和证书，是否继续？"
   [uninstall_vl_confirm]="将删除 VLESS (sing-box) 及其配置文件，是否继续？"
   [hy_uninst_vl_dep]="VLESS 当前正在复用 Hysteria2 的本地伪装站。卸载 Hysteria2 前，请先为 VLESS 指定一个外部 REALITY 域名："
@@ -864,7 +867,7 @@ M_ZH=(
   [m_update_sub]="更新协议内核  ▶"
   [m_update_h]="更新协议内核"
   [mu_all]="更新全部已安装内核"
-  [m_uninstall_all]="卸载全部节点"
+  [m_uninstall_all]="卸载 nodectl 和全部节点"
   [m_reinstall_hy]="重新安装 Hysteria2（覆盖当前 HY2 配置）"
   [m_uninstall_hy]="卸载 Hysteria2"
   [m_reinstall_vl]="重新安装 VLESS（覆盖当前 VLESS 配置）"
@@ -989,6 +992,9 @@ M_ZH=(
   [cdn_auto_ports]="自动模式固定使用源站 TCP 443；如需其他回源端口，请选择手动证书模式。"
   [cdn_auto_opts]="自动模式只需代理域名。请省略 PEM 参数，或选择手动证书模式。"
   [cdn_auto_blocked]="自动模式的 CDN 节点预留 TCP 80 和 443。请先移除 CDN 节点，再启动有冲突的配置。"
+  [cdn_managed_vless]="检测到 nodectl 管理的 VLESS-REALITY 正在监听 TCP 443。"
+  [cdn_move_vless]="现在将 VLESS 调整到 TCP %s 吗？即使稍后取消 CDN 安装，也需更新客户端链接并放行新端口。"
+  [cdn_move_cli]="请交互安装 CDN 以调整 VLESS，或先在 VLESS 菜单修改监听端口。"
   [cdn_auto_stop_hint]="请运行 sudo systemctl disable --now %s 停用冲突服务，再重试。节点配置会保留。"
   [cdn_acme_issue]="正在申请或复用 %s 的 Let's Encrypt 证书。"
   [cdn_acme_failed]="证书申请失败。请允许 Cloudflare 访问源站 TCP 80，并检查 /.well-known/acme-challenge/ 是否被重定向、访问规则或回源规则拦截。"
@@ -1102,6 +1108,7 @@ show_changelog() {
       fi
       echo
     fi
+    echo "  v2.3.1 分开安装直连节点，保留单节点卸载后的管理入口，支持迁移受管 VLESS 的冲突端口。"
     echo "  v2.3.0 增加仅输入域名的 CDN 安装方式，自动签发和续期回源证书。"
     echo "  v2.2.0 新增 Cloudflare CDN 节点：独立 Xray 运行 VLESS + XHTTP（HTTP/2），支持复用远端 SS-2022 出站。"
     echo
@@ -1125,6 +1132,7 @@ show_changelog() {
       fi
       echo
     fi
+    echo "  v2.3.1 separates direct node installs, keeps nodectl after node removal, and offers to move a conflicting managed VLESS port."
     echo "  v2.3.0 installs CDN nodes from a hostname and manages origin certificate issuance and renewal."
     echo "  v2.2.0 adds a Cloudflare CDN node with VLESS + XHTTP over HTTP/2 and optional shared SS-2022 egress."
     echo
@@ -1822,6 +1830,35 @@ cdn_socket_owners() {
   port_users_except t "$1" "$exclude" cdn
 }
 
+# Move only a verified managed listener. Persist the port as a separate change
+# so a later certificate failure cannot restore stale VLESS client details.
+adjust_vless_for_cdn() {
+  local pid sockets free_port
+  [[ -f $STATE_FILE && $VL_ENABLED == yes && $VL_PORT == 443 ]] || return 0
+  systemctl is-active --quiet "$SB_SERVICE" || return 0
+  pid=$(systemctl show -p MainPID --value "$SB_SERVICE") || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 0
+  sockets=$(cdn_socket_owners 443)
+  [[ -n $sockets && $sockets == *"pid=$pid,"* ]] || return 0
+  if grep -qv "pid=$pid," <<<"$sockets"; then return 0; fi
+  jq -e --arg id "$VL_UUID" 'any(.inbounds[]?; .tag == "vless-in" and .type == "vless" and .listen_port == 443 and any(.users[]?; .uuid == $id))' "$SB_CONF" >/dev/null || return 0
+  warn "$(t cdn_managed_vless)"
+  [[ $HY_ENABLED != yes && ! ( $VL_ADDR_MODE == custom && ${VL_CUSTOM_ADDR,,} == "$CDN_DOMAIN" ) ]] || return 0
+  [[ -z $(cdn_socket_owners 80) ]] || return 0
+  for free_port in "${ALLOWED_PORTS[@]}"; do
+    [[ $free_port != 443 && $free_port != "$SS_PORT" && -z $(port_users_except t "$free_port") ]] || continue
+    if ((ASSUME_YES)); then
+      warn "$(t cdn_move_cli)"
+      return 1
+    fi
+    confirm "$(t cdn_move_vless "$free_port")" n || return 1
+    (load_state && VL_PORT=$free_port && apply_changes sb --firewall) || return 1
+    VL_PORT=$free_port
+    return 0
+  done
+  return 0
+}
+
 check_cdn_auto_ports() {
   local port owner busy=0
   if [[ $HY_ENABLED == yes ]] &&
@@ -1918,7 +1955,7 @@ collect_cdn_config() {
   CDN_DOMAIN=$domain
   if [[ $CDN_CERT_MODE == auto ]]; then
     CDN_PORT=443
-    check_cdn_auto_ports || return 1
+    adjust_vless_for_cdn && check_cdn_auto_ports || return 1
   else
     collect_cdn_port && collect_cdn_pem || return 1
   fi
@@ -3587,6 +3624,10 @@ version_state() {
     return
   fi
   if ! hy_core_present && ! sb_core_present && ! cdn_core_present; then
+    if [[ -f $STATE_FILE && $HY_ENABLED == no && $VL_ENABLED == no && $SS_ENABLED == no && $CDN_ENABLED == no ]]; then
+      echo none
+      return
+    fi
     echo partial
     return
   fi
@@ -4138,27 +4179,25 @@ do_install_dispatch() {
       elif [[ -n $OPT_SS_PORT$OPT_SS_PASSWORD$OPT_SS_NAME ]]; then
         mode=landing
       elif [[ -n $OPT_DOMAIN && -n $OPT_MASQ ]]; then
-        if [[ -n $OPT_UUID$OPT_FP$OPT_VL_PORT$OPT_VL_MASQ$OPT_SNI ]]; then mode=both; else mode=hy2; fi
+        mode=hy2
       elif [[ -n $OPT_SNI ]]; then
         mode=vless
       else
-        mode=both
+        err "nodectl install {hy2|vless|landing|cdn|both}"; return 1
       fi
     else
       title "$(t install_mode_title)"
-      echo "  1. $(t im_both)"
-      echo "  2. $(t im_hy2)"
-      echo "  3. $(t im_vless)"
-      echo "  4. $(t im_landing)"
-      echo "  5. $(t cdn_install)"
+      echo "  1. $(t im_hy2)"
+      echo "  2. $(t im_vless)"
+      echo "  3. $(t im_landing)"
+      echo "  4. $(t cdn_install)"
       while :; do
-        ask c "$(t choose) [1-5]" "1"
+        ask c "$(t choose) [1-4]" "1"
         case ${c//[[:space:]]/} in
-          1) mode=both; break ;;
-          2) mode=hy2; break ;;
-          3) mode=vless; break ;;
-          4) mode=landing; break ;;
-          5) mode=cdn; break ;;
+          1) mode=hy2; break ;;
+          2) mode=vless; break ;;
+          3) mode=landing; break ;;
+          4) mode=cdn; break ;;
           *) err "$(t invalid_choice)" ;;
         esac
       done
@@ -4311,11 +4350,6 @@ do_uninstall_hy() {
 
   HY_ENABLED=no
   HY_DOMAIN="" HY_EMAIL="" HY_PASSWORD="" HY_MASQ_URL="" HY_NAME=""
-  if ! vl_installed && ! ss_installed && [[ $CDN_ENABLED != yes ]]; then
-    OUT_ENABLED=no OUT_SERVER="" OUT_PORT=0 OUT_PASSWORD="" OUT_NAME=""
-    [[ -n $(sb_bin) || -d $SB_DIR ]] && remove_sb_files
-    finalize_full_cleanup
-  fi
   sync_sb_systemd_dropin
   systemctl daemon-reload
   if sb_needed; then
@@ -4323,9 +4357,9 @@ do_uninstall_hy() {
   elif [[ $OUT_ENABLED == yes && -f $SB_CONF ]]; then
     remove_sb_files
   fi
-  save_state
+  save_state || return 1
   info "$(t uninstall_hy_done)"
-  show_share
+  any_installed && show_share
   return 0
 }
 
@@ -4339,7 +4373,11 @@ do_uninstall_vl() {
   VL_UUID="" VL_PRIVATE_KEY="" VL_PUBLIC_KEY="" VL_SHORT_ID="" VL_SNI="" VL_NAME=""
 
   if sb_needed; then
-    write_sb_config && restart_and_verify_sb >/dev/null 2>&1 || true
+    if systemctl is-active --quiet "$SB_SERVICE"; then
+      apply_changes sb --quiet-share || return 1
+    else
+      write_sb_config || return 1
+    fi
   else
     remove_sb_files
   fi
@@ -4347,17 +4385,17 @@ do_uninstall_vl() {
   systemctl daemon-reload
 
   if hy_installed || ss_installed || [[ $CDN_ENABLED == yes ]]; then
-    if hy_installed && [[ $HY_TCP_MASQ == yes && -z $(port_users_except t "$HY_PORT" '"hysteria"') ]]; then
+    if hy_installed && systemctl is-active --quiet "$HY_SERVICE" && [[ $HY_TCP_MASQ == yes && -z $(port_users_except t "$HY_PORT" '"hysteria"') ]]; then
       write_hy_config
       restart_and_verify_hy >/dev/null 2>&1 || true
     fi
-    save_state
+    save_state || return 1
     info "$(t uninstall_vl_done)"
     show_share
     return 0
   fi
   OUT_ENABLED=no
-  finalize_full_cleanup
+  save_state && info "$(t uninstall_vl_done)"
 }
 
 do_uninstall_ss() {
@@ -4370,7 +4408,11 @@ do_uninstall_ss() {
   SS_PORT=0 SS_PASSWORD="" SS_NAME=""
 
   if sb_needed; then
-    write_sb_config && restart_and_verify_sb >/dev/null 2>&1 || true
+    if systemctl is-active --quiet "$SB_SERVICE"; then
+      apply_changes sb --quiet-share || return 1
+    else
+      write_sb_config || return 1
+    fi
   else
     remove_sb_files
   fi
@@ -4380,12 +4422,12 @@ do_uninstall_ss() {
   systemctl daemon-reload
 
   if hy_installed || vl_installed || [[ $CDN_ENABLED == yes ]]; then
-    save_state
+    save_state || return 1
     info "$(t uninstall_ss_done)"
     show_share
     return 0
   fi
-  finalize_full_cleanup
+  save_state && info "$(t uninstall_ss_done)"
 }
 
 do_uninstall_cdn() {
@@ -4397,17 +4439,12 @@ do_uninstall_cdn() {
   confirm "$(t cdn_remove_ask)" n || { info "$(t aborted)"; return 0; }
   remove_cdn_installation || return 1
   CDN_ENABLED=no CDN_DOMAIN="" CDN_PORT=8443 CDN_UUID="" CDN_PATH="" CDN_EGRESS=direct CDN_CERT_MODE=manual
-  info "$(t cdn_removed)"
-  if [[ $HY_ENABLED == yes || $VL_ENABLED == yes || $SS_ENABLED == yes ]]; then
-    save_state
-  else
-    finalize_full_cleanup
-  fi
+  save_state && info "$(t cdn_removed)"
 }
 
 do_uninstall_all() {
   load_state
-  if [[ ! -x $HY_BIN && ! -d $HY_DIR && -z $(sb_bin) && ! -d $SB_DIR && ! -e $CDN_UNIT && ! -x $CDN_BIN && ! -d $CDN_ACME_DIR ]]; then
+  if [[ ! -f $STATE_FILE && ! -f $SHORTCUT && ! -x $HY_BIN && ! -d $HY_DIR && -z $(sb_bin) && ! -d $SB_DIR && ! -e $CDN_UNIT && ! -x $CDN_BIN && ! -d $CDN_ACME_DIR ]]; then
     err "$(t not_installed)"
     return 1
   fi
@@ -4427,7 +4464,8 @@ do_uninstall_all() {
 
 do_uninstall_dispatch() {
   case ${TARGET,,} in
-    '' | all | both) do_uninstall_all ;;
+    all) do_uninstall_all ;;
+    '' | both) err "nodectl uninstall {hy2|vless|landing|cdn|all}"; return 1 ;;
     hy2 | hysteria | hysteria2) do_uninstall_hy ;;
     vless | reality) do_uninstall_vl ;;
     landing | ss | ss2022) do_uninstall_ss ;;
@@ -5314,23 +5352,18 @@ build_main() {
       menu_item act show_changelog "$(t m_changelog)"
       if cdn_installed && { hy_installed || sb_needed; }; then
         menu_item sub menu_updates "$(t m_update_sub)"
-        menu_item danger do_uninstall_all "$(t m_uninstall_all)"
       elif cdn_installed; then
         menu_item act do_update_cdn "$(t cdn_update)"
-        menu_item danger do_uninstall_cdn "$(t cdn_uninstall)"
       elif ((pure_ss)); then
         menu_item act do_update_sb "$(t m_update_sb)"
-        menu_item danger do_uninstall_ss "$(t m_uninstall_ss)"
       elif hy_installed && sb_needed && sb_core_present; then
         menu_item sub menu_updates "$(t m_update_sub)"
-        menu_item danger do_uninstall_all "$(t m_uninstall_all)"
       elif hy_installed; then
         menu_item act do_update_hy "$(t m_update_hy)"
-        menu_item danger do_uninstall_hy "$(t m_uninstall_hy)"
       else
         menu_item act do_update_sb "$(t m_update_sb)"
-        menu_item danger do_uninstall_vl "$(t m_uninstall_vl)"
       fi
+      menu_item danger do_uninstall_all "$(t m_uninstall_all)"
       ;;
     legacy)
       menu_item act show_share "$(t m_share)"
@@ -5341,7 +5374,6 @@ build_main() {
       menu_item act self_update "$(t m_selfupdate)"
       ;;
     partial)
-      menu_item act do_install_both "$(t m_inst_both)"
       menu_item act do_install_hy "$(t m_inst_hy)"
       menu_item act do_install_vl "$(t m_inst_vl)"
       menu_item act do_install_ss "$(t m_inst_landing)"
@@ -5350,12 +5382,12 @@ build_main() {
       menu_item danger do_uninstall_all "$(t m_uninstall_all)"
       ;;
     none)
-      menu_item act do_install_both "$(t m_inst_both)"
       menu_item act do_install_hy "$(t m_inst_hy)"
       menu_item act do_install_vl "$(t m_inst_vl)"
       menu_item act do_install_ss "$(t m_inst_landing)"
       menu_item sub menu_cdn_install "$(t cdn_install)"
       menu_item act self_update "$(t m_selfupdate)"
+      if [[ -f $STATE_FILE ]]; then menu_item danger do_uninstall_all "$(t m_uninstall_all)"; fi
       ;;
   esac
 }
@@ -5389,7 +5421,7 @@ Commands:
   self-update                       Update this management script (keeps node configs)
   changelog                         Show version changelog
   bbr [on|off|status]               Kernel TCP BBR (accelerates VLESS/SS-2022 TCP & outbound)
-  uninstall [all|hy2|vless|landing|cdn] Remove node(s) and configurations
+  uninstall {all|hy2|vless|landing|cdn} Remove node(s) and configurations
 
 Common Options:
   --lang en|zh              UI language (default: en, or env NODECTL_LANG)

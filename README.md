@@ -24,7 +24,7 @@
 
 ## nodectl.sh
 
-[scripts/nodectl.sh](scripts/nodectl.sh) 由原 `hy2.sh` 演进升级而来（当前 v2.3.0），面向 Ubuntu 26.04 LTS，以 root 运行。支持部署 **Hysteria2**、**VLESS + XTLS-Vision + REALITY**、**Cloudflare CDN（VLESS + XHTTP）** 和 **Shadowsocks-2022 落地机**，提供交互菜单、节点分享链接、内核 TCP BBR、服务更新、配置回滚及卸载。
+[scripts/nodectl.sh](scripts/nodectl.sh) 由原 `hy2.sh` 演进升级而来（当前 v2.3.1），面向 Ubuntu 26.04 LTS，以 root 运行。支持部署 **Hysteria2**、**VLESS + XTLS-Vision + REALITY**、**Cloudflare CDN（VLESS + XHTTP）** 和 **Shadowsocks-2022 落地机**，提供交互菜单、节点分享链接、内核 TCP BBR、服务更新、配置回滚及卸载。
 
 - **运行方式与快捷指令**：管道运行时菜单从当前终端读取输入，参数放在 `bash -s --` 之后。安装后自动写入 `/usr/local/bin/nodectl` 快捷指令，之后直接输入 `nodectl` 即可打开管理菜单。
 - **直连节点与落地机部署（无需 Nginx）**：
@@ -37,6 +37,7 @@
   - **双协议共享同一落地出口**：VLESS 在 `sing-box` 内部直接通过 `Shadowsocks-2022` 出站转发；Hysteria2 通过本机回环 `127.0.0.1:18080` SOCKS5 桥接接入本机 `sing-box` 出站（仅装 Hysteria2 时也会自动按需拉起本地回环桥接，不占用任何公网端口）。
   - **防 DNS 泄漏**：转发流量保持域名状态直达落地机，由落地机本地完成最终 DNS 解析；客户端仍只需导入原有的单条节点链接，无需配置链式代理。
 - **客户端兼容性**：VLESS 服务端采用官方 `sing-box` 内核，避免新版 Xray 强制 `minClientVer` 与后量子 `X25519MLKEM768` 校验导致 Mihomo 系客户端（Clash Verge Rev、FlClash、OpenClash 等）导入 `vless://` 链接静默断流的问题；支持选择客户端 uTLS 指纹（默认 `chrome`）。
+- **安装与卸载**：首次菜单可分别安装 Hysteria2 和 VLESS。节点子菜单只移除所选节点，卸载最后一个节点也会保留管理入口。要移除管理脚本及全部节点，请在主菜单选择「卸载 nodectl 和全部节点」，或运行 `sudo nodectl uninstall all`。
 - **监听端口**：支持常见 HTTPS 端口（`443` 默认，`8443`、`2053`、`2083`、`2087`、`2096`）。双协议单独卸载任意一方时，另一方的监听与伪装会自动平滑恢复或引导切换。
 - **防火墙（ufw）**：脚本不主动修改 ufw 规则；检测到 ufw 已启用时提示需手动放行的端口与命令（同时提醒在云安全组放行）。
 - **Hysteria2 带宽 / 拥塞控制**：
@@ -66,6 +67,8 @@ curl -fsSL https://raw.githubusercontent.com/Kaolennoodle/utilities/main/scripts
 ```
 
 脚本用 Certbot 在 `80` 上完成 Let's Encrypt HTTP-01 验证，自动申请、安装和续期证书。Cloudflare 按默认端口用 HTTPS 回源到 `443`，无需填写 PEM 路径、提供 Cloudflare Token 或添加端口改写规则。[Let's Encrypt HTTP-01](https://letsencrypt.org/docs/challenge-types/#http-01-challenge)
+
+交互安装时，若确认 TCP 443 的监听进程、入站配置和 UUID 属于本脚本管理的独立 VLESS，脚本会建议迁到空闲端口。确认后需放行新端口并更新客户端链接；后续 CDN 申请证书失败也会保留此次端口调整。使用 `--yes` 遇到该冲突会退出并提示交互处理。
 
 若现有 Hysteria2、REALITY 或 SS-2022 服务占用这些端口，脚本会给出停用命令。例如 Hysteria2 占用 `80` 时，执行 `sudo systemctl disable --now hysteria-server.service` 后重试。这个操作保留节点配置。移除此 CDN 节点后，可用对应的 `sudo systemctl enable --now <服务名>` 恢复之前手动停用的服务。
 
