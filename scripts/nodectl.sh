@@ -23,7 +23,7 @@
 #   nodectl link | status | update | self-update | changelog | bbr [on|off|status] | uninstall
 #
 
-SCRIPT_VERSION="2.3.1"
+SCRIPT_VERSION="2.3.2"
 # Oldest installation version (including legacy hy2.sh) this script can adopt in place.
 MIN_UPGRADE_VERSION="1.3.1"
 SCRIPT_URL="https://raw.githubusercontent.com/Kaolennoodle/utilities/main/scripts/nodectl.sh"
@@ -141,6 +141,12 @@ PUB_IP4="" PUB_IP6="" IPS_DETECTED="" LAST_BACKUP_TS=""
 declare -A M_EN M_ZH
 
 M_EN=(
+  [no_free_port]="No free port found for %s."
+  [dns_other]="Check all records. These addresses do not match the detected public IPs: %s"
+  [dns_error]="DNS query failed for %s."
+  [migration_failed]="State migration failed. Check disk space and permissions."
+  [core_recovery]="Recovery incomplete. Backup files retained in %s."
+  [not_ready]="Service inactive or required listeners missing: %s"
   [need_root]="This script must be run as root (try: %s)."
   [no_systemd]="systemd is required but was not found."
   [os_unsupported]="Unsupported OS: %s. This script targets Ubuntu 26.04 LTS."
@@ -157,7 +163,7 @@ M_EN=(
   [port_default]="default"
   [recommended]="recommended"
   [st_running]="running"
-  [st_stopped]="stopped"
+  [st_stopped]="stopped or not ready"
   [st_notinst]="not installed"
   [st_partial]="not managed by this script"
   [aborted]="Aborted."
@@ -311,7 +317,7 @@ M_EN=(
   [fw_ufw_manual]="ufw is active. This script does not modify ufw rules; please allow manually: %s (e.g. %s)."
   [fw_ufw_uninstall]="ufw is active. If you added firewall rules (%s), remove them manually if no longer needed."
   [fw_cloud]="Remember to allow %s in your cloud provider's security group."
-  [starting_hy]="Starting Hysteria2 and verifying certificate (up to 3 minutes) "
+  [starting_hy]="Starting Hysteria2 and checking listeners (up to 3 minutes)"
   [hy_start_ok]="Hysteria2 is up and running."
   [hy_start_fail]="Hysteria2 failed to start. Recent logs:"
   [hy_start_timeout]="Timed out waiting for Hysteria2. Recent logs:"
@@ -569,7 +575,7 @@ M_EN=(
   [bad_any_port]="Port must be between 1 and 65535."
   [out_self_err]="Remote landing server cannot be this server's own IP/domain."
   [checking_out]="Testing TCP connectivity to landing server %s:%s ..."
-  [out_reach_ok]="Landing server %s:%s is reachable."
+  [out_reach_ok]="Connected to %s:%s over TCP. Authentication, forwarding and UDP were not tested."
   [out_reach_fail]="Could not connect to %s:%s over TCP (check landing server status & firewall)."
   [out_info_title]="Current outbound / landing status"
   [out_status_direct]="Current mode: Direct exit from this server."
@@ -587,6 +593,12 @@ M_EN=(
 )
 
 M_ZH=(
+  [no_free_port]="没有找到可供 %s 使用的空闲端口。"
+  [dns_other]="以下地址与检测到的公网 IP 不匹配，请逐条核实：%s"
+  [dns_error]="无法完成 %s 记录查询。"
+  [migration_failed]="状态迁移失败，请检查磁盘空间和权限。"
+  [core_recovery]="恢复未完成，已保留备份文件于 %s。"
+  [not_ready]="服务未运行或未监听所需端口：%s"
   [need_root]="请使用 root 权限运行此脚本（例如：%s）。"
   [no_systemd]="未检测到 systemd，本脚本依赖 systemd。"
   [os_unsupported]="不支持的系统：%s。本脚本面向 Ubuntu 26.04 LTS。"
@@ -603,7 +615,7 @@ M_ZH=(
   [port_default]="默认"
   [recommended]="推荐"
   [st_running]="运行中"
-  [st_stopped]="已停止"
+  [st_stopped]="已停止或未就绪"
   [st_notinst]="未安装"
   [st_partial]="非本脚本管理"
   [aborted]="已取消。"
@@ -757,7 +769,7 @@ M_ZH=(
   [fw_ufw_manual]="检测到 ufw 已启用，本脚本不会自动修改 ufw 规则，请手动放行：%s（例如：%s）。"
   [fw_ufw_uninstall]="检测到 ufw 已启用，如之前添加过放行规则（%s），请按需手动清理。"
   [fw_cloud]="请记得在云服务商安全组中放行：%s。"
-  [starting_hy]="正在启动 Hysteria2 并验证证书（最长约 3 分钟）"
+  [starting_hy]="正在启动 Hysteria2 并检查监听端口（最长约 3 分钟）"
   [hy_start_ok]="Hysteria2 已成功运行。"
   [hy_start_fail]="Hysteria2 启动失败，最近日志如下："
   [hy_start_timeout]="等待 Hysteria2 启动超时，最近日志如下："
@@ -1015,7 +1027,7 @@ M_ZH=(
   [bad_any_port]="端口须为 1 到 65535 之间的整数。"
   [out_self_err]="远端落地机地址不能指向本机自身 IP 或域名。"
   [checking_out]="正在测试到落地机 %s:%s 的 TCP 连通性……"
-  [out_reach_ok]="落地机 %s:%s 连通性测试通过。"
+  [out_reach_ok]="落地机 %s:%s TCP 建连成功。未验证认证、转发或 UDP。"
   [out_reach_fail]="无法通过 TCP 连接落地机 %s:%s（请检查落地机服务状态及安全组/防火墙）。"
   [out_info_title]="当前出站与落地机状态"
   [out_status_direct]="当前出站模式：本机直接出站（未启用落地机转发）。"
@@ -1108,6 +1120,7 @@ show_changelog() {
       fi
       echo
     fi
+    echo "  v2.3.2 修复服务状态误判、端口冲突、配置回滚、证书重签与更新恢复。"
     echo "  v2.3.1 分开安装直连节点，保留单节点卸载后的管理入口，支持迁移受管 VLESS 的冲突端口。"
     echo "  v2.3.0 增加仅输入域名的 CDN 安装方式，自动签发和续期回源证书。"
     echo "  v2.2.0 新增 Cloudflare CDN 节点：独立 Xray 运行 VLESS + XHTTP（HTTP/2），支持复用远端 SS-2022 出站。"
@@ -1132,6 +1145,7 @@ show_changelog() {
       fi
       echo
     fi
+    echo "  v2.3.2 fixes service checks, port conflicts, rollback, certificate reissue and update recovery."
     echo "  v2.3.1 separates direct node installs, keeps nodectl after node removal, and offers to move a conflicting managed VLESS port."
     echo "  v2.3.0 installs CDN nodes from a hostname and manages origin certificate issuance and renewal."
     echo "  v2.2.0 adds a Cloudflare CDN node with VLESS + XHTTP over HTTP/2 and optional shared SS-2022 egress."
@@ -1511,63 +1525,33 @@ out_hub_label() {
 # ---------------------------------------------------------------------------
 # State persistence & migration from hy2.sh
 # ---------------------------------------------------------------------------
-save_state() {
-  mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || return 1
-  (
-    umask 077
-    local tmp
-    tmp=$(mktemp "$STATE_DIR/.state.XXXXXX") || return 1
-    trap 'rm -f "$tmp"' EXIT
-    {
-      printf 'INSTALLED_VERSION=%q\n' "$SCRIPT_VERSION"
-      printf 'HY_ENABLED=%q\n' "$HY_ENABLED"
-      printf 'HY_DOMAIN=%q\n' "$HY_DOMAIN"
-      printf 'HY_PORT=%q\n' "$HY_PORT"
-      printf 'HY_EMAIL=%q\n' "$HY_EMAIL"
-      printf 'HY_PASSWORD=%q\n' "$HY_PASSWORD"
-      printf 'HY_MASQ_URL=%q\n' "$HY_MASQ_URL"
-      printf 'HY_NAME=%q\n' "$HY_NAME"
-      printf 'HY_TCP_MASQ=%q\n' "$HY_TCP_MASQ"
-      printf 'HY_LOCAL_PORT=%q\n' "$HY_LOCAL_PORT"
-      printf 'HY_BW_MODE=%q\n' "$HY_BW_MODE"
-      printf 'HY_BW_UP=%q\n' "$HY_BW_UP"
-      printf 'HY_BW_DOWN=%q\n' "$HY_BW_DOWN"
-      printf 'VL_ENABLED=%q\n' "$VL_ENABLED"
-      printf 'VL_PORT=%q\n' "$VL_PORT"
-      printf 'VL_UUID=%q\n' "$VL_UUID"
-      printf 'VL_PRIVATE_KEY=%q\n' "$VL_PRIVATE_KEY"
-      printf 'VL_PUBLIC_KEY=%q\n' "$VL_PUBLIC_KEY"
-      printf 'VL_SHORT_ID=%q\n' "$VL_SHORT_ID"
-      printf 'VL_FP=%q\n' "$VL_FP"
-      printf 'VL_MASQ_MODE=%q\n' "$VL_MASQ_MODE"
-      printf 'VL_SNI=%q\n' "$VL_SNI"
-      printf 'VL_ADDR_MODE=%q\n' "$VL_ADDR_MODE"
-      printf 'VL_CUSTOM_ADDR=%q\n' "$VL_CUSTOM_ADDR"
-      printf 'VL_NAME=%q\n' "$VL_NAME"
-      printf 'SS_ENABLED=%q\n' "$SS_ENABLED"
-      printf 'SS_PORT=%q\n' "$SS_PORT"
-      printf 'SS_METHOD=%q\n' "$SS_METHOD"
-      printf 'SS_PASSWORD=%q\n' "$SS_PASSWORD"
-      printf 'SS_ADDR_MODE=%q\n' "$SS_ADDR_MODE"
-      printf 'SS_CUSTOM_ADDR=%q\n' "$SS_CUSTOM_ADDR"
-      printf 'SS_NAME=%q\n' "$SS_NAME"
-      printf 'OUT_ENABLED=%q\n' "$OUT_ENABLED"
-      printf 'OUT_SERVER=%q\n' "$OUT_SERVER"
-      printf 'OUT_PORT=%q\n' "$OUT_PORT"
-      printf 'OUT_METHOD=%q\n' "$OUT_METHOD"
-      printf 'OUT_PASSWORD=%q\n' "$OUT_PASSWORD"
-      printf 'OUT_NAME=%q\n' "$OUT_NAME"
-      printf 'HY_SOCKS_PORT=%q\n' "$HY_SOCKS_PORT"
-      printf 'CDN_ENABLED=%q\n' "$CDN_ENABLED"
-      printf 'CDN_DOMAIN=%q\n' "$CDN_DOMAIN"
-      printf 'CDN_PORT=%q\n' "$CDN_PORT"
-      printf 'CDN_UUID=%q\n' "$CDN_UUID"
-      printf 'CDN_PATH=%q\n' "$CDN_PATH"
-      printf 'CDN_EGRESS=%q\n' "$CDN_EGRESS"
-      printf 'CDN_CERT_MODE=%q\n' "$CDN_CERT_MODE"
-    } >"$tmp" && mv -f "$tmp" "$STATE_FILE"
+render_state() {
+  local field
+  local -a fields=(
+    HY_ENABLED HY_DOMAIN HY_PORT HY_EMAIL HY_PASSWORD HY_MASQ_URL
+    HY_NAME HY_TCP_MASQ HY_LOCAL_PORT HY_BW_MODE HY_BW_UP HY_BW_DOWN
+    VL_ENABLED VL_PORT VL_UUID VL_PRIVATE_KEY VL_PUBLIC_KEY VL_SHORT_ID
+    VL_FP VL_MASQ_MODE VL_SNI VL_ADDR_MODE VL_CUSTOM_ADDR VL_NAME
+    SS_ENABLED SS_PORT SS_METHOD SS_PASSWORD SS_ADDR_MODE SS_CUSTOM_ADDR
+    SS_NAME OUT_ENABLED OUT_SERVER OUT_PORT OUT_METHOD OUT_PASSWORD
+    OUT_NAME HY_SOCKS_PORT CDN_ENABLED CDN_DOMAIN CDN_PORT CDN_UUID
+    CDN_PATH CDN_EGRESS CDN_CERT_MODE
   )
+  printf 'INSTALLED_VERSION=%q\n' "$SCRIPT_VERSION" || return 1
+  for field in "${fields[@]}"; do
+    printf '%s=%q\n' "$field" "${!field}" || return 1
+  done
 }
+
+save_state() (
+  umask 077
+  mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || return 1
+  local tmp
+  tmp=$(mktemp "$STATE_DIR/.state.XXXXXX") || return 1
+  trap 'rm -f "$tmp"' EXIT
+  render_state >"$tmp" && cmp -s "$tmp" <(render_state) &&
+    bash -n "$tmp" && mv -f "$tmp" "$STATE_FILE"
+)
 
 normalize_loaded_state() {
   [[ ${HY_PORT:-} =~ ^[0-9]+$ ]] || HY_PORT=443
@@ -1600,7 +1584,7 @@ load_legacy_hy2_vars() {
   local BW_MODE="" BW_UP=0 BW_DOWN=0
   INSTALLED_VERSION=""
   # shellcheck disable=SC1090
-  . "$LEGACY_HY_STATE"
+  . "$LEGACY_HY_STATE" || return 1
   HY_ENABLED="yes"
   HY_DOMAIN=$DOMAIN
   HY_PORT=${PORT:-443}
@@ -1623,10 +1607,10 @@ load_state() {
   CDN_ENABLED=no CDN_DOMAIN="" CDN_PORT=8443 CDN_UUID="" CDN_PATH="" CDN_EGRESS=direct CDN_CERT_MODE=manual
   if [[ -f $STATE_FILE ]]; then
     # shellcheck disable=SC1090
-    . "$STATE_FILE"
+    . "$STATE_FILE" || return 1
     normalize_loaded_state
   elif [[ -f $LEGACY_HY_STATE ]]; then
-    load_legacy_hy2_vars
+    load_legacy_hy2_vars || return 1
   fi
   return 0
 }
@@ -1714,30 +1698,55 @@ detect_ips() {
 }
 
 resolve() {
-  local out
-  out=$(dig +short +time=3 +tries=1 "$1" "$2" @1.1.1.1 2>/dev/null)
-  [[ -z $out ]] && out=$(dig +short +time=3 +tries=1 "$1" "$2" 2>/dev/null)
-  if [[ $2 == A ]]; then
-    grep -E '^[0-9]+(\.[0-9]+){3}$' <<<"$out"
-  else
-    grep ':' <<<"$out" | tr 'A-F' 'a-f'
-  fi
+  local out server
+  for server in @1.1.1.1 ''; do
+    if out=$(dig +noall +comments +answer +time=3 +tries=1 "$1" "$2" ${server:+"$server"} 2>/dev/null) &&
+      [[ $out == *"status: NOERROR,"* ]]; then
+      awk -v type="$2" '$4 == type {print tolower($5)}' <<<"$out"
+      return 0
+    fi
+  done
+  return 1
+}
+
+same_address() {
+  [[ -n $2 ]] || return 1
+  [[ ${1,,} == "${2,,}" ]] && return 0
+  [[ $1 == *:* && $2 == *:* ]] || return 1
+  awk -v a="$1" -v b="$2" '
+    function expand(ip,   halves,n,left,right,i,out,l,r) {
+      n=split(tolower(ip),halves,"::")
+      left=split(halves[1],l,":")
+      right=split(halves[2],r,":")
+      for(i=1;i<=left;i++) {sub(/^0+/,"",l[i]); out=out l[i] ":"}
+      if(n==2) for(i=left+right;i<8;i++) out=out ":"
+      for(i=1;i<=right;i++) {sub(/^0+/,"",r[i]); out=out r[i] ":"}
+      return out
+    }
+    BEGIN {exit (expand(a) != expand(b))}
+  '
 }
 
 check_domain_dns() {
-  local d=$1 a4 a6 ok=0 aaaa_bad=0
+  local d=$1 a4 a6 addr ok=0 failed=0
+  local -a other=()
   info "$(t checking_dns "$d")"
   detect_ips
-  a4=$(resolve "$d" A)
-  a6=$(resolve "$d" AAAA)
+  a4=$(resolve "$d" A) || { warn "$(t dns_error A)"; failed=1; }
+  a6=$(resolve "$d" AAAA) || { warn "$(t dns_error AAAA)"; failed=1; }
   echo "  $(t server_ip "${PUB_IP4:-$(t none)}" "${PUB_IP6:-$(t none)}")"
   echo "  $(t dns_records "$(join_lines "$a4")" "$(join_lines "$a6")")"
-  [[ -n $PUB_IP4 ]] && grep -qxF "$PUB_IP4" <<<"$a4" && ok=1
-  [[ -n $PUB_IP6 ]] && grep -qxF "$PUB_IP6" <<<"$a6" && ok=1
-  if [[ -n $a6 ]] && ! { [[ -n $PUB_IP6 ]] && grep -qxF "$PUB_IP6" <<<"$a6"; }; then aaaa_bad=1; fi
-  if ((ok && !aaaa_bad)); then info "$(t dns_ok)"; return 0; fi
+  while read -r addr; do
+    [[ -n $addr ]] || continue
+    if same_address "$addr" "$PUB_IP4" || same_address "$addr" "$PUB_IP6"; then
+      ok=1
+    else
+      other+=("$addr")
+    fi
+  done <<<"$a4"$'\n'"$a6"
+  if ((ok && !failed && !${#other[@]})); then info "$(t dns_ok)"; return 0; fi
   if ((!ok)); then warn "$(t dns_mismatch)"; warn "$(t dns_cf_hint)"; fi
-  ((aaaa_bad)) && warn "$(t dns_aaaa_warn)"
+  if ((${#other[@]})); then warn "$(t dns_other "${other[*]}")"; fi
   confirm "$(t continue_anyway)" n
 }
 
@@ -1794,16 +1803,41 @@ check_reality_sni() {
   return 0
 }
 
-# Socket inspection. $1 = t|u, $2 = port, $3 = ERE of process names to exclude.
+# Socket inspection. $1 = t|u, $2 = port, $3 = ERE of managed PIDs to exclude.
 port_users_except() {
   local proto=$1 port=$2 excl=${3:-} out
-  out=$(ss -H -"$proto"lnp "sport = :$port" 2>/dev/null)
+  out=$(ss -H -"$proto"lnp "sport = :$port" 2>/dev/null) || { printf "ss: %s/%s" "$port" "$proto"; return 1; }
   [[ -n $excl ]] && out=$(grep -Ev "$excl" <<<"$out")
   if [[ -z $out && $proto == t && $CDN_ENABLED == yes && ${4:-} != cdn ]] &&
     [[ $port == "$CDN_PORT" || ($CDN_CERT_MODE == auto && $port == 80) ]]; then
     out=$(t cdn_label)
   fi
   printf '%s' "$out"
+}
+
+# Ignore only the MainPID of a managed listener which this operation replaces.
+direct_port_users() {
+  local proto=$1 port=$2 role=$3 pid exclude="" svc
+  if [[ $SS_ENABLED == yes && $SS_PORT == "$port" && $role != ss ]]; then
+    printf 'SS-2022'
+    return
+  fi
+  for svc in "$HY_SERVICE" "$SB_SERVICE"; do
+    if [[ $svc == "$HY_SERVICE" ]]; then
+      [[ $role != ss && $role != socks && ($port == "$HY_PORT" || $port == "$HY_LOCAL_PORT" || $port == 80) ]] || continue
+      [[ $HY_ENABLED == yes ]] || continue
+    else
+      case $role in
+        vl|shared) [[ $VL_ENABLED == yes && $port == "$VL_PORT" ]] || continue ;;
+        socks) [[ $OUT_ENABLED == yes && $port == "$HY_SOCKS_PORT" ]] || continue ;;
+        ss) [[ $SS_ENABLED == yes && $port == "$SS_PORT" ]] || continue ;;
+        *) continue ;;
+      esac
+    fi
+    pid=$(systemctl show -p MainPID --value "$svc" 2>/dev/null)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && exclude+="${exclude:+|}pid=$pid,"
+  done
+  port_users_except "$proto" "$port" "$exclude"
 }
 
 cdn_sb_overlaps() {
@@ -1987,33 +2021,33 @@ collect_cdn_pem() {
 
 check_port80() {
   local out
-  out=$(port_users_except t 80 '"hysteria"')
+  out=$(direct_port_users t 80 hy)
   [[ -n $out ]] && { err "$(t port_busy 80 tcp)"; echo "$out"; die "$(t port80_required)"; }
 }
 
 ensure_local_port() {
   local p=${HY_LOCAL_PORT:-18443} out
   for ((; p <= 18550; p++)); do
-    out=$(port_users_except t "$p" '"hysteria"')
+    out=$(direct_port_users t "$p" hy)
     if [[ -z $out ]]; then
       HY_LOCAL_PORT=$p
       return 0
     fi
   done
-  HY_LOCAL_PORT=18443
+  return 1
 }
 
 ensure_socks_port() {
   local p=${HY_SOCKS_PORT:-18080} out
   for ((; p <= 18180; p++)); do
     ((p == HY_LOCAL_PORT)) && continue
-    out=$(port_users_except t "$p" '"sing-box"')
+    out=$(direct_port_users t "$p" socks)
     if [[ -z $out ]]; then
       HY_SOCKS_PORT=$p
       return 0
     fi
   done
-  HY_SOCKS_PORT=18080
+  return 1
 }
 
 gen_random_ss_port() {
@@ -2021,12 +2055,12 @@ gen_random_ss_port() {
   for ((tries = 0; tries < 40; tries++)); do
     p=$((20000 + (RANDOM % 35000)))
     ((p == HY_PORT || p == VL_PORT || p == HY_LOCAL_PORT || p == HY_SOCKS_PORT)) && continue
-    if [[ -z $(port_users_except t "$p" '"sing-box"') && -z $(port_users_except u "$p" '"sing-box"') ]]; then
+    if [[ -z $(direct_port_users t "$p" ss) && -z $(direct_port_users u "$p" ss) ]]; then
       printf '%s' "$p"
       return 0
     fi
   done
-  printf '38492'
+  return 1
 }
 
 check_clock_sync() {
@@ -2227,7 +2261,7 @@ collect_vl_masq() {
   fi
   if [[ -n $OPT_VL_MASQ ]]; then
     case ${OPT_VL_MASQ,,} in
-      hy2) VL_MASQ_MODE=hy2; ensure_local_port; return 0 ;;
+      hy2) VL_MASQ_MODE=hy2; ensure_local_port || die "$(t no_free_port HTTPS)"; return 0 ;;
       external) VL_MASQ_MODE=external; collect_sni; return 0 ;;
       *) die "$(t unknown_arg "--vless-masq $OPT_VL_MASQ")" ;;
     esac
@@ -2239,7 +2273,7 @@ collect_vl_masq() {
   fi
   if ((ASSUME_YES)); then
     VL_MASQ_MODE=hy2
-    ensure_local_port
+    ensure_local_port || die "$(t no_free_port HTTPS)"
     return 0
   fi
   title "$(t vl_masq_title)"
@@ -2249,7 +2283,7 @@ collect_vl_masq() {
   while :; do
     ask c "$(t vl_masq_choose)" "$def"
     case ${c//[[:space:]]/} in
-      1) VL_MASQ_MODE=hy2; ensure_local_port; return 0 ;;
+      1) VL_MASQ_MODE=hy2; ensure_local_port || die "$(t no_free_port HTTPS)"; return 0 ;;
       2) VL_MASQ_MODE=external; collect_sni; return 0 ;;
       *) err "$(t invalid_choice)" ;;
     esac
@@ -2258,6 +2292,7 @@ collect_vl_masq() {
 
 collect_vl_addr() {
   if [[ -n $OPT_ADDR ]]; then
+    if [[ $VL_MASQ_MODE == hy2 ]]; then die "$(t addr_hy2_note "$HY_DOMAIN")"; fi
     local h=${OPT_ADDR//[\[\]]/}
     valid_host "$h" || die "$(t bad_addr)"
     if [[ $CDN_ENABLED == yes && ${h,,} == "$CDN_DOMAIN" ]]; then die "$(t cdn_dupe_domain)"; fi
@@ -2325,9 +2360,9 @@ collect_shared_port() {
   if [[ -n $OPT_PORT ]] || ((ASSUME_YES)); then
     p=${OPT_PORT:-443}
     valid_port "$p" || die "$(t bad_port "${ALLOWED_PORTS[*]}")"
-    out=$(port_users_except u "$p" '"hysteria"')
+    out=$(direct_port_users u "$p" hy)
     [[ -n $out ]] && { err "$(t port_busy "$p" udp)"; echo "$out"; die "$(t udp_port_required "$p")"; }
-    out=$(port_users_except t "$p" '"hysteria"|"sing-box"')
+    out=$(direct_port_users t "$p" shared)
     [[ -n $out ]] && { err "$(t port_busy "$p" tcp)"; echo "$out"; die "$(t tcp_port_required "$p")"; }
     HY_PORT=$p VL_PORT=$p HY_TCP_MASQ=yes
     return 0
@@ -2338,9 +2373,9 @@ collect_shared_port() {
     if ! p=$(pick_allowed_port "$c"); then
       err "$(t bad_port "${ALLOWED_PORTS[*]}")"; continue
     fi
-    out=$(port_users_except u "$p" '"hysteria"')
+    out=$(direct_port_users u "$p" hy)
     if [[ -n $out ]]; then err "$(t port_busy "$p" udp)"; echo "$out"; warn "$(t port_retry)"; continue; fi
-    out=$(port_users_except t "$p" '"hysteria"|"sing-box"')
+    out=$(direct_port_users t "$p" shared)
     if [[ -n $out ]]; then err "$(t port_busy "$p" tcp)"; echo "$out"; warn "$(t port_retry)"; continue; fi
     HY_PORT=$p VL_PORT=$p HY_TCP_MASQ=yes
     return 0
@@ -2353,12 +2388,12 @@ collect_hy_port() {
   if [[ -n $opt_p ]] || ((ASSUME_YES)); then
     p=${opt_p:-$HY_PORT}
     valid_port "$p" || die "$(t bad_port "${ALLOWED_PORTS[*]}")"
-    out=$(port_users_except u "$p" '"hysteria"')
+    out=$(direct_port_users u "$p" hy)
     [[ -n $out ]] && { err "$(t port_busy "$p" udp)"; echo "$out"; die "$(t udp_port_required "$p")"; }
     if [[ $VL_ENABLED == yes && $VL_PORT == "$p" ]]; then
-      ensure_local_port
+      ensure_local_port || die "$(t no_free_port HTTPS)"
     elif [[ $mode == install || $HY_TCP_MASQ == yes ]]; then
-      out=$(port_users_except t "$p" '"hysteria"')
+      out=$(direct_port_users t "$p" hy)
       if [[ -n $out ]]; then
         warn "$(t port_busy "$p" tcp)"; echo "$out"; warn "$(t tcp_port_busy "$p")"
         if confirm "$(t tcp_port_continue "$p")" n; then HY_TCP_MASQ=no; else die "$(t aborted)"; fi
@@ -2377,12 +2412,12 @@ collect_hy_port() {
       err "$(t bad_port "${ALLOWED_PORTS[*]}")"; continue
     fi
     [[ $mode == modify && $p == "$HY_PORT" ]] && return 0
-    out=$(port_users_except u "$p" '"hysteria"')
+    out=$(direct_port_users u "$p" hy)
     if [[ -n $out ]]; then err "$(t port_busy "$p" udp)"; echo "$out"; warn "$(t port_retry)"; continue; fi
     if [[ $VL_ENABLED == yes && $VL_PORT == "$p" ]]; then
-      ensure_local_port
+      ensure_local_port || die "$(t no_free_port HTTPS)"
     elif [[ $mode == install || $HY_TCP_MASQ == yes ]]; then
-      out=$(port_users_except t "$p" '"hysteria"')
+      out=$(direct_port_users t "$p" hy)
       if [[ -n $out ]]; then
         warn "$(t port_busy "$p" tcp)"; echo "$out"; warn "$(t tcp_port_busy "$p")"
         if confirm "$(t tcp_port_continue "$p")" n; then
@@ -2402,15 +2437,13 @@ collect_hy_port() {
 # Collect VLESS TCP port (install | modify). If HY_ENABLED == yes and port == HY_PORT,
 # hysteria's public TCP listener is excluded from conflict check since nodectl shifts it to loopback.
 collect_vl_port() {
-  local mode=${1:-install} opt_p=${OPT_VL_PORT:-$OPT_PORT} p out c excl
+  local mode=${1:-install} opt_p=${OPT_VL_PORT:-$OPT_PORT} p out c
   if [[ -n $opt_p ]] || ((ASSUME_YES)); then
     p=${opt_p:-$VL_PORT}
     valid_port "$p" || die "$(t bad_port "${ALLOWED_PORTS[*]}")"
-    excl='"sing-box"'
-    [[ $HY_ENABLED == yes && $p == "$HY_PORT" ]] && excl='"sing-box"|"hysteria"'
-    out=$(port_users_except t "$p" "$excl")
+    out=$(direct_port_users t "$p" vl)
     [[ -n $out ]] && { err "$(t port_busy "$p" tcp)"; echo "$out"; die "$(t tcp_port_required "$p")"; }
-    [[ $HY_ENABLED == yes && $p == "$HY_PORT" ]] && ensure_local_port
+    if [[ $HY_ENABLED == yes && $p == "$HY_PORT" ]]; then ensure_local_port || die "$(t no_free_port HTTPS)"; fi
     VL_PORT=$p
     return 0
   fi
@@ -2422,11 +2455,9 @@ collect_vl_port() {
       err "$(t bad_port "${ALLOWED_PORTS[*]}")"; continue
     fi
     [[ $mode == modify && $p == "$VL_PORT" ]] && return 0
-    excl='"sing-box"'
-    [[ $HY_ENABLED == yes && $p == "$HY_PORT" ]] && excl='"sing-box"|"hysteria"'
-    out=$(port_users_except t "$p" "$excl")
+    out=$(direct_port_users t "$p" vl)
     if [[ -n $out ]]; then err "$(t port_busy "$p" tcp)"; echo "$out"; warn "$(t port_retry)"; continue; fi
-    [[ $HY_ENABLED == yes && $p == "$HY_PORT" ]] && ensure_local_port
+    if [[ $HY_ENABLED == yes && $p == "$HY_PORT" ]]; then ensure_local_port || die "$(t no_free_port HTTPS)"; fi
     VL_PORT=$p
     return 0
   done
@@ -2519,17 +2550,17 @@ collect_bandwidth() {
 collect_ss_port() {
   local mode=${1:-install} opt_p=${OPT_SS_PORT:-$OPT_PORT} p def out_t out_u
   def=$SS_PORT
-  ((def == 0)) && def=$(gen_random_ss_port)
+  if ((def == 0)) && [[ -z $opt_p ]]; then def=$(gen_random_ss_port) || die "$(t no_free_port SS-2022)"; fi
   if [[ -n $opt_p ]] || ((ASSUME_YES)); then
     p=${opt_p:-$def}
     valid_ss_port "$p" || die "$(t bad_ss_port)"
     p=$((10#$p))
     if ! { [[ $mode == modify && $p == "$SS_PORT" ]]; }; then
-      if { [[ $VL_ENABLED == yes && $p == "$VL_PORT" ]] || [[ $HY_ENABLED == yes && $p == "$HY_PORT" ]]; }; then
+      if [[ ($VL_ENABLED == yes && $p == "$VL_PORT") || ($HY_ENABLED == yes && ($p == "$HY_PORT" || $(hy_effective_listen_https) == *":$p")) ]]; then
         die "$(t ss_port_required "$p")"
       fi
-      out_t=$(port_users_except t "$p" '"sing-box"')
-      out_u=$(port_users_except u "$p" '"sing-box"')
+      out_t=$(direct_port_users t "$p" ss)
+      out_u=$(direct_port_users u "$p" ss)
       if [[ -n $out_t || -n $out_u ]]; then
         [[ -n $out_t ]] && { err "$(t port_busy "$p" tcp)"; echo "$out_t"; }
         [[ -n $out_u ]] && { err "$(t port_busy "$p" udp)"; echo "$out_u"; }
@@ -2549,11 +2580,11 @@ collect_ss_port() {
     fi
     p=$((10#$p))
     [[ $mode == modify && $p == "$SS_PORT" ]] && return 0
-    if { [[ $VL_ENABLED == yes && $p == "$VL_PORT" ]] || [[ $HY_ENABLED == yes && $p == "$HY_PORT" ]]; }; then
+    if [[ ($VL_ENABLED == yes && $p == "$VL_PORT") || ($HY_ENABLED == yes && ($p == "$HY_PORT" || $(hy_effective_listen_https) == *":$p")) ]]; then
       err "$(t ss_port_required "$p")"; warn "$(t port_retry)"; continue
     fi
-    out_t=$(port_users_except t "$p" '"sing-box"')
-    out_u=$(port_users_except u "$p" '"sing-box"')
+    out_t=$(direct_port_users t "$p" ss)
+    out_u=$(direct_port_users u "$p" ss)
     if [[ -n $out_t || -n $out_u ]]; then
       [[ -n $out_t ]] && { err "$(t port_busy "$p" tcp)"; echo "$out_t"; }
       [[ -n $out_u ]] && { err "$(t port_busy "$p" udp)"; echo "$out_u"; }
@@ -2755,9 +2786,9 @@ run_hy_installer() {
 }
 
 install_hy_core() {
+  [[ -x $HY_BIN ]] && return 0
   info "$(t installing_hy)"
-  run_hy_installer || die "$(t hy_core_failed)"
-  [[ -x $HY_BIN ]] || die "$(t hy_core_failed)"
+  run_hy_installer && [[ -x $HY_BIN ]] || { err "$(t hy_core_failed)"; return 1; }
 }
 
 install_sb_repo() {
@@ -2791,9 +2822,9 @@ install_sb_core() {
   [[ -n $(sb_bin) ]] && return 0
   info "$(t installing_sb)"
   if ! install_sb_repo; then
-    run_sb_installer || die "$(t sb_core_failed)"
+    run_sb_installer || { err "$(t sb_core_failed)"; return 1; }
   fi
-  [[ -n $(sb_bin) ]] || die "$(t sb_core_failed)"
+  [[ -n $(sb_bin) ]] || { err "$(t sb_core_failed)"; return 1; }
 }
 
 cdn_version() { "$CDN_BIN" version 2>/dev/null | awk 'NR == 1 {print $2}'; }
@@ -2990,26 +3021,26 @@ gen_reality_keypair() {
 }
 
 prepare_hy_dirs() {
-  mkdir -p "$HY_DIR" "$HY_ACME_DIR" "$BACKUP_DIR"
-  chmod 700 "$BACKUP_DIR"
+  mkdir -p "$HY_DIR" "$HY_ACME_DIR" "$BACKUP_DIR" || return 1
+  chmod 700 "$BACKUP_DIR" || return 1
   if id hysteria >/dev/null 2>&1; then chown -R hysteria:hysteria "$HY_DATA"; fi
 }
 
 prepare_sb_dirs() {
-  mkdir -p "$SB_DIR" "$SB_DATA" "$BACKUP_DIR"
-  chmod 700 "$BACKUP_DIR"
+  mkdir -p "$SB_DIR" "$SB_DATA" "$BACKUP_DIR" || return 1
+  chmod 700 "$BACKUP_DIR" || return 1
   if id sing-box >/dev/null 2>&1; then chown -R sing-box:sing-box "$SB_DATA"; fi
 }
 
 sync_sb_systemd_dropin() {
   if [[ $VL_ENABLED == yes && $HY_ENABLED == yes && $VL_MASQ_MODE == hy2 ]]; then
-    mkdir -p "$SB_DROPIN_DIR"
+    mkdir -p "$SB_DROPIN_DIR" || return 1
     cat >"$SB_DROPIN_FILE" <<EOF
 [Unit]
 After=$HY_SERVICE
 EOF
   else
-    rm -f "$SB_DROPIN_FILE"
+    rm -f "$SB_DROPIN_FILE" || return 1
     rmdir "$SB_DROPIN_DIR" 2>/dev/null || true
   fi
 }
@@ -3017,7 +3048,7 @@ EOF
 write_hy_config() {
   local tmp lhttps rc=0
   lhttps=$(hy_effective_listen_https)
-  tmp=$(mktemp) || die "mktemp failed"
+  tmp=$(mktemp) || return 1
   {
     echo "# Generated by nodectl.sh v$SCRIPT_VERSION on $(date '+%F %T')"
     echo "# Manual edits will be overwritten when configuration is modified via nodectl."
@@ -3064,7 +3095,7 @@ write_hy_config() {
         echo "ignoreClientBandwidth: true"
         ;;
     esac
-  } >"$tmp"
+  } | cat >"$tmp" || { rm -f "$tmp"; return 1; }
   install -m 640 -o root -g "$(hy_group)" "$tmp" "$HY_CONF" || rc=$?
   rm -f "$tmp"
   return "$rc"
@@ -3074,6 +3105,7 @@ write_sb_config() {
   local tmp sb sni hs_host hs_port ib_str="" b need_dns=0 resolver_line="" rc=0
   local -a inbounds=()
   sb=$(sb_bin)
+  [[ -n $sb ]] || return 1
 
   if [[ $VL_ENABLED == yes ]]; then
     sni=$(vl_effective_sni)
@@ -3140,7 +3172,7 @@ write_sb_config() {
     fi
   fi
 
-  tmp=$(mktemp) || die "mktemp failed"
+  tmp=$(mktemp) || return 1
   {
     echo "{"
     echo '  "log": {'
@@ -3181,30 +3213,39 @@ EOOUT
   ]
 }
 EODIR
-  } >"$tmp"
+  } | cat >"$tmp" || { rm -f "$tmp"; return 1; }
 
-  if [[ -n $sb ]]; then
-    local chk_err
-    if ! chk_err=$("$sb" check -c "$tmp" 2>&1); then
-      rm -f "$tmp"
-      err "$(t sb_check_fail)"
-      echo "$chk_err" >&2
-      return 1
-    fi
+  local chk_err
+  if ! chk_err=$("$sb" check -c "$tmp" 2>&1); then
+    rm -f "$tmp"
+    err "$(t sb_check_fail)"
+    echo "$chk_err" >&2
+    return 1
   fi
   install -m 640 -o root -g "$(sb_group)" "$tmp" "$SB_CONF" || rc=$?
   rm -f "$tmp"
   return "$rc"
 }
 
-tune_hy_sysctl() {
-  cat >"$HY_SYSCTL_FILE" <<'EOF'
-# Added by nodectl.sh: larger UDP buffers for QUIC (recommended by Hysteria)
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-EOF
-  if sysctl -p "$HY_SYSCTL_FILE" >/dev/null 2>&1; then info "$(t sysctl_done)"; else warn "$(t sysctl_fail)"; fi
-}
+tune_hy_sysctl() (
+  local tmp key value
+  local -A target
+  tmp=$(mktemp "$HY_SYSCTL_FILE.XXXXXX") || return 1
+  trap 'rm -f "$tmp"' EXIT
+  echo '# Added by nodectl.sh: UDP buffers for QUIC' >"$tmp" || return 1
+  for key in rmem_max wmem_max; do
+    value=$(sysctl -n "net.core.$key") || return 1
+    [[ $value =~ ^[0-9]+$ ]] || return 1
+    target[$key]=$((value > 16777216 ? value : 16777216))
+    echo "net.core.$key = ${target[$key]}" >>"$tmp" || return 1
+  done
+  chmod 644 "$tmp" && mv -f "$tmp" "$HY_SYSCTL_FILE" &&
+    sysctl -p "$HY_SYSCTL_FILE" >/dev/null || return 1
+  for key in rmem_max wmem_max; do
+    [[ $(sysctl -n "net.core.$key") == "${target[$key]}" ]] || return 1
+  done
+  info "$(t sysctl_done)"
+)
 
 # ---- Kernel TCP BBR -------------------------------------------------------
 bbr_cc()      { cat "$PROC_NET/ipv4/tcp_congestion_control" 2>/dev/null || echo "-"; }
@@ -3228,8 +3269,8 @@ migrate_legacy_bbr() {
       echo "# previous_qdisc=${qdisc:-fq_codel}"
       echo "net.core.default_qdisc = fq"
       echo "net.ipv4.tcp_congestion_control = bbr"
-    } >"$BBR_FILE"
-    rm -f "$LEGACY_BBR_FILE"
+    } >"$BBR_FILE" || return 1
+    rm -f "$LEGACY_BBR_FILE" || return 1
   fi
   if [[ -f $LEGACY_BBR_MODLOAD && ! -f $BBR_MODLOAD ]]; then
     mv -f "$LEGACY_BBR_MODLOAD" "$BBR_MODLOAD"
@@ -3349,86 +3390,94 @@ warn_firewall() {
 }
 
 # ---- Service startup & verification ---------------------------------------
-restart_and_verify_hy() {
-  require_direct_service_ports hy || return 1
-  local since state logs i
-  since=$(date '+%Y-%m-%d %H:%M:%S')
-  systemctl daemon-reload
-  systemctl enable "$HY_SERVICE" >/dev/null 2>&1
-  systemctl restart "$HY_SERVICE"
-  printf '\033[32m[INFO]\033[0m %s' "$(t starting_hy)"
-  for ((i = 0; i < 90; i++)); do
-    sleep 2
-    printf '.'
-    logs=$(journalctl -u "$HY_SERVICE" --since "$since" --no-pager -o cat 2>/dev/null)
-    state=$(systemctl is-active "$HY_SERVICE" 2>/dev/null)
-    if grep -q 'server up and running' <<<"$logs"; then
-      echo
-      info "$(t hy_start_ok)"
-      return 0
-    fi
-    if grep -q 'FATAL' <<<"$logs" || [[ $state == failed || $state == inactive ]]; then
-      echo
-      err "$(t hy_start_fail)"
-      tail -n 30 <<<"$logs"
-      warn "$(t hy_fail_hints)"
-      return 1
-    fi
-  done
-  echo
-  err "$(t hy_start_timeout)"
-  tail -n 30 <<<"$logs"
-  warn "$(t hy_fail_hints)"
-  return 1
+# A running process alone does not imply it owns all required sockets.
+owns_listener() {
+  local pid=$1 proto=$2 port=$3 addr=${4:-} sockets
+  sockets=$(ss -H "-${proto}lnp" "sport = :$port" 2>/dev/null) || return 1
+  awk -v pid="pid=$pid," -v addr="$addr" -v port="$port" '
+    index($0, pid) && (!addr || $4 == addr ":" port) { found=1 }
+    END { exit !found }
+  ' <<<"$sockets"
+}
+
+hy_listeners_ready() {
+  local pid=$1 https
+  owns_listener "$pid" u "$HY_PORT" || return 1
+  https=$(hy_effective_listen_https)
+  case $https in
+    :*) owns_listener "$pid" t "$HY_PORT" ;;
+    127.0.0.1:*) owns_listener "$pid" t "$HY_LOCAL_PORT" 127.0.0.1 ;;
+  esac
 }
 
 sb_listeners_ready() {
-  if [[ $VL_ENABLED == yes ]] && [[ -z $(ss -H -tln "sport = :$VL_PORT" 2>/dev/null) ]]; then return 1; fi
-  if [[ $SS_ENABLED == yes ]] && [[ -z $(ss -H -tln "sport = :$SS_PORT" 2>/dev/null) ]]; then return 1; fi
-  if [[ $OUT_ENABLED == yes && $HY_ENABLED == yes ]] && [[ -z $(ss -H -tln "sport = :$HY_SOCKS_PORT" 2>/dev/null) ]]; then return 1; fi
+  local pid=$1
+  if [[ $VL_ENABLED == yes ]]; then owns_listener "$pid" t "$VL_PORT" || return 1; fi
+  if [[ $SS_ENABLED == yes ]]; then
+    owns_listener "$pid" t "$SS_PORT" && owns_listener "$pid" u "$SS_PORT" || return 1
+  fi
+  if [[ $OUT_ENABLED == yes && $HY_ENABLED == yes ]]; then
+    owns_listener "$pid" t "$HY_SOCKS_PORT" 127.0.0.1 || return 1
+  fi
   return 0
 }
 
-restart_and_verify_sb() {
-  require_direct_service_ports sb || return 1
-  local since state logs i
-  since=$(date '+%Y-%m-%d %H:%M:%S')
-  sync_sb_systemd_dropin
-  systemctl daemon-reload
-  systemctl enable "$SB_SERVICE" >/dev/null 2>&1
-  info "$(t starting_sb)"
-  systemctl restart "$SB_SERVICE"
-  for ((i = 0; i < 15; i++)); do
-    sleep 1
-    logs=$(journalctl -u "$SB_SERVICE" --since "$since" --no-pager -o cat 2>/dev/null)
-    state=$(systemctl is-active "$SB_SERVICE" 2>/dev/null)
-    if [[ $state == active ]] && sb_listeners_ready; then
-      info "$(t sb_start_ok)"
-      return 0
-    fi
-    if grep -qi 'FATAL' <<<"$logs" || [[ $state == failed || $state == inactive ]]; then
-      err "$(t sb_start_fail)"
-      tail -n 30 <<<"$logs"
-      return 1
-    fi
-  done
-  err "$(t sb_start_fail)"
-  tail -n 30 <<<"$logs"
+service_ready() {
+  local svc=$1 pid
+  systemctl is-active --quiet "$svc" || return 1
+  pid=$(systemctl show -p MainPID --value "$svc") || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ && (-z ${2:-} || $pid == "$2") ]] || return 1
+  case $svc in
+    "$HY_SERVICE") hy_listeners_ready "$pid" ;;
+    "$SB_SERVICE") sb_listeners_ready "$pid" ;;
+    "$CDN_SERVICE") owns_listener "$pid" t "$CDN_PORT" ;;
+    *) return 1 ;;
+  esac
+}
+
+restart_direct_service() {
+  local svc=$1 kind=$2 timeout=$3 i pid state
+  info "$(t "starting_$kind")"
+  systemctl daemon-reload || return 1
+  if [[ ${4:-} != preserve ]]; then systemctl enable "$svc" >/dev/null || return 1; fi
+  if systemctl restart "$svc"; then
+    for ((i=0; i<timeout; i++)); do
+      state=$(systemctl is-active "$svc")
+      [[ $state != failed && $state != inactive ]] || break
+      if [[ $state == active ]]; then
+        pid=$(systemctl show -p MainPID --value "$svc") || break
+        if [[ $pid =~ ^[1-9][0-9]*$ ]] && service_ready "$svc" "$pid"; then
+          sleep 1
+          service_ready "$svc" "$pid" || break
+          info "$(t "${kind}_start_ok")"
+          return 0
+        fi
+      fi
+      sleep 1
+    done
+  fi
+  err "$(t "${kind}_start_fail")"
+  journalctl -u "$svc" -n 30 --no-pager -o cat >&2
+  [[ $kind == hy ]] && warn "$(t hy_fail_hints)"
   return 1
 }
 
-cdn_listener_ready() {
-  local pid
-  pid=$(systemctl show -p MainPID --value "$CDN_SERVICE" 2>/dev/null) || return 1
-  [[ $pid =~ ^[1-9][0-9]*$ ]] &&
-    grep -Fq "pid=$pid," <<<"$(ss -H -tlnp "sport = :$CDN_PORT" 2>/dev/null)"
+restart_and_verify_hy() {
+  require_direct_service_ports hy && restart_direct_service "$HY_SERVICE" hy 180 "${1:-}"
 }
+
+restart_and_verify_sb() {
+  require_direct_service_ports sb && sync_sb_systemd_dropin &&
+    restart_direct_service "$SB_SERVICE" sb 15 "${1:-}"
+}
+
+cdn_listener_ready() { service_ready "$CDN_SERVICE"; }
 
 restart_and_verify_cdn() {
   local i
   if systemctl restart "$CDN_SERVICE"; then
     for ((i = 0; i < 15; i++)); do
-      if systemctl is-active --quiet "$CDN_SERVICE" && cdn_listener_ready; then return 0; fi
+      if cdn_listener_ready; then return 0; fi
       systemctl is-failed --quiet "$CDN_SERVICE" && break
       sleep 1
     done
@@ -3443,126 +3492,182 @@ backup_configs() {
   LAST_BACKUP_TS="$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"
   mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR" || return 1
   [[ ! -f $STATE_FILE ]] || cp -a "$STATE_FILE" "$BACKUP_DIR/state.env.$LAST_BACKUP_TS" || return 1
-  [[ ! -f $HY_CONF ]] || cp -a "$HY_CONF" "$BACKUP_DIR/hy-config.yaml.$LAST_BACKUP_TS" || return 1
-  [[ ! -f $SB_CONF ]] || cp -a "$SB_CONF" "$BACKUP_DIR/sb-config.json.$LAST_BACKUP_TS" || return 1
-  if [[ ${1:-} == cdn && -f $CDN_CONF ]]; then
+  if [[ $1 == hy || $1 == both ]]; then
+    [[ ! -f $HY_CONF ]] || cp -a "$HY_CONF" "$BACKUP_DIR/hy-config.yaml.$LAST_BACKUP_TS" || return 1
+  fi
+  if [[ $1 == sb || $1 == both ]]; then
+    [[ ! -f $SB_CONF ]] || cp -a "$SB_CONF" "$BACKUP_DIR/sb-config.json.$LAST_BACKUP_TS" || return 1
+    [[ ! -f $SB_DROPIN_FILE ]] || cp -a "$SB_DROPIN_FILE" "$BACKUP_DIR/dropin.$LAST_BACKUP_TS" || return 1
+  fi
+  if [[ $2 == 1 && -f $CDN_CONF ]]; then
     cp -a "$CDN_DIR" "$BACKUP_DIR/cdn.$LAST_BACKUP_TS" || return 1
   fi
   local f ts
   # shellcheck disable=SC2012
   while read -r f; do
     [[ -n $f ]] || continue
-    ts=${f##*.state.env.}
     ts=${f##*state.env.}
+    [[ $ts != "$LAST_BACKUP_TS" ]] || continue
+    rm -f "$BACKUP_DIR/dropin.$ts"
     rm -f "$BACKUP_DIR/state.env.$ts" "$BACKUP_DIR/hy-config.yaml.$ts" "$BACKUP_DIR/sb-config.json.$ts"
     rm -rf "$BACKUP_DIR/cdn.$ts"
   done < <(ls -1t "$BACKUP_DIR"/state.env.* 2>/dev/null | tail -n +11)
 }
 
 restore_cdn_backup() {
-  local ts=$1 was_active=$2
+  local ts=$1 cdn_active=$2
   if [[ -d $BACKUP_DIR/cdn.$ts ]]; then
     cp -a "$BACKUP_DIR/cdn.$ts/." "$CDN_DIR/" || return 1
-    if ((was_active)); then restart_and_verify_cdn; else systemctl stop "$CDN_SERVICE"; fi
+    if ((cdn_active)); then restart_and_verify_cdn; else systemctl stop "$CDN_SERVICE"; fi
   else
     systemctl disable --now "$CDN_SERVICE" >/dev/null 2>&1 || return 1
     rm -f "$CDN_CONF" "$CDN_CERT" "$CDN_KEY"
   fi
 }
 
-restore_backup() {
-  local ts=$1 rc=0
-  [[ ! -f "$BACKUP_DIR/state.env.$ts" ]] || install -m 600 "$BACKUP_DIR/state.env.$ts" "$STATE_FILE" || rc=1
-  [[ ! -f "$BACKUP_DIR/hy-config.yaml.$ts" ]] ||
-    install -m 640 -o root -g "$(hy_group)" "$BACKUP_DIR/hy-config.yaml.$ts" "$HY_CONF" || rc=1
-  if [[ -f "$BACKUP_DIR/sb-config.json.$ts" ]]; then
-    install -m 640 -o root -g "$(sb_group)" "$BACKUP_DIR/sb-config.json.$ts" "$SB_CONF" || rc=1
-  else
-    rm -f "$SB_CONF" || rc=1
-  fi
-  load_state
-  sync_sb_systemd_dropin
-  systemctl daemon-reload
-  if ! sb_needed; then
-    systemctl disable --now "$SB_SERVICE" >/dev/null 2>&1 || true
-  fi
-  if [[ $(hy_effective_listen_https) == :* ]]; then
-    if sb_needed; then systemctl restart "$SB_SERVICE" >/dev/null 2>&1 || rc=1; fi
-    if [[ $HY_ENABLED == yes ]]; then restart_and_verify_hy >/dev/null 2>&1 || rc=1; fi
-  else
-    if [[ $HY_ENABLED == yes ]]; then restart_and_verify_hy >/dev/null 2>&1 || rc=1; fi
-    if sb_needed; then systemctl restart "$SB_SERVICE" >/dev/null 2>&1 || rc=1; fi
-  fi
-  return "$rc"
+restore_file() {
+  if [[ -f $1 ]]; then mkdir -p "${2%/*}" && cp -a "$1" "$2"; else rm -f "$2"; fi
 }
 
+# save_state is the last (atomic) commit. Until then the file on disk
+# describes the previous topology, including which process owned public TCP.
+# The service maps are local to the calling apply_changes transaction.
 rollback_apply() {
-  local scope=$1 with_cdn=$2 was_active=$3 ok=1
-  if [[ $scope == cdn ]]; then
-    load_state
-  else
-    restore_backup "$LAST_BACKUP_TS" || ok=0
+  local ts=$LAST_BACKUP_TS ok=1 svc
+  load_state || ok=0
+  if [[ $1 == hy || $1 == both ]]; then
+    restore_file "$BACKUP_DIR/hy-config.yaml.$ts" "$HY_CONF" || ok=0
   fi
-  if ((with_cdn)); then restore_cdn_backup "$LAST_BACKUP_TS" "$was_active" || ok=0; fi
+  if [[ $1 == sb || $1 == both ]]; then
+    restore_file "$BACKUP_DIR/sb-config.json.$ts" "$SB_CONF" || ok=0
+    restore_file "$BACKUP_DIR/dropin.$ts" "$SB_DROPIN_FILE" || ok=0
+  fi
+  # Release candidate ports before starting the previous listeners.
+  for svc in "${!touched[@]}"; do
+    if systemctl is-active --quiet "$svc" || systemctl is-failed --quiet "$svc" || [[ $(systemctl is-active "$svc") == activating ]]; then
+      systemctl stop "$svc" || ok=0
+    fi
+    if [[ ${unit_enabled[$svc]} == yes ]]; then
+      systemctl enable "$svc" >/dev/null || ok=0
+    elif systemctl is-enabled --quiet "$svc"; then
+      systemctl disable "$svc" >/dev/null || ok=0
+    fi
+  done
+  if [[ $1 == sb || $1 == both || ${#touched[@]} -gt 0 ]]; then systemctl daemon-reload || ok=0; fi
+  for svc in "$HY_SERVICE" "$SB_SERVICE"; do
+    [[ ${touched[$svc]:-} && ${was_active[$svc]:-} == yes ]] || continue
+    if [[ $svc == "$HY_SERVICE" && $HY_ENABLED == yes ]]; then
+      restart_direct_service "$svc" hy 180 preserve || ok=0
+    elif [[ $svc == "$SB_SERVICE" ]] && sb_needed; then
+      restart_direct_service "$svc" sb 15 preserve || ok=0
+    else
+      systemctl restart "$svc" || ok=0
+    fi
+  done
+  if (($2)); then
+    restore_cdn_backup "$ts" "$3" || ok=0
+    if [[ ${unit_enabled[$CDN_SERVICE]} == no ]] && systemctl is-enabled --quiet "$CDN_SERVICE"; then
+      systemctl disable "$CDN_SERVICE" >/dev/null || ok=0
+    fi
+  fi
   if ((ok)); then warn "$(t backup_restored)"; else err "$(t cdn_rollback_failed)"; fi
   return 1
 }
 
-# apply_changes <hy|sb|vl|both|cdn> [--cdn] [--check-cdn-edge] [--firewall] [--quiet-share]
-# Automatically orders service restarts when public TCP ports hand off between HY2 and sing-box.
+prepare_direct_install() {
+  if [[ ($1 == hy || $1 == both) && $2 != bridge ]]; then
+    if [[ ! -x $HY_BIN ]]; then touched[$HY_SERVICE]=1; fi
+    install_hy_core && prepare_hy_dirs || return 1
+  fi
+  if [[ $1 == sb || $1 == both ]] && sb_needed; then
+    if [[ -z $(sb_bin) ]]; then touched[$SB_SERVICE]=1; fi
+    install_sb_core && prepare_sb_dirs || return 1
+    if [[ $VL_ENABLED == yes && ($2 == vl || $2 == both) ]]; then
+      if [[ -z $VL_PRIVATE_KEY || -z $VL_PUBLIC_KEY ]]; then
+        gen_reality_keypair || { err "$(t sb_core_failed)"; return 1; }
+      fi
+      [[ -n $VL_SHORT_ID ]] || VL_SHORT_ID=$(gen_short_id) || return 1
+    fi
+  fi
+  info "$(t writing_config)"
+}
+
+# apply_changes <hy|sb|vl|both|cdn> [--install KIND] [--cdn] [--check-cdn-edge] [--firewall] [--quiet-share]
 apply_changes() {
-  local scope=${1:-both} fw_hint=0 quiet_share=0 with_cdn=0 check_edge=0 cdn_was_active=0 ok=1 a cdn_write_rc=0
-  shift || true
-  for a in "$@"; do
-    [[ $a == --firewall ]] && fw_hint=1
-    [[ $a == --quiet-share ]] && quiet_share=1
-    [[ $a == --cdn ]] && with_cdn=1
-    [[ $a == --check-cdn-edge ]] && check_edge=1
+  local scope=$1 fw_hint=0 quiet_share=0 with_cdn=0 check_edge=0 cdn_was_active=0 ok=1 cdn_write_rc=0
+  local installing="" svc mode
+  local -a services=()
+  local -A was_active=() unit_enabled=() touched=()
+  shift
+  while (($#)); do
+    case $1 in
+      --firewall) fw_hint=1 ;;
+      --quiet-share) quiet_share=1 ;;
+      --cdn) with_cdn=1 ;;
+      --check-cdn-edge) check_edge=1 ;;
+      --install) installing=$2; shift ;;
+      *) return 1 ;;
+    esac
+    shift
   done
   [[ $scope == vl ]] && scope=sb
-  [[ $scope == cdn ]] && with_cdn=1
+  case $scope in
+    hy) services=("$HY_SERVICE") ;;
+    sb) services=("$SB_SERVICE") ;;
+    both)
+      if [[ $(hy_effective_listen_https) == :* ]]; then
+        services=("$SB_SERVICE" "$HY_SERVICE")
+      else
+        services=("$HY_SERVICE" "$SB_SERVICE")
+      fi ;;
+    cdn) with_cdn=1 ;;
+    *) return 1 ;;
+  esac
   require_direct_service_ports "$scope" || return 1
-
+  backup_configs "$scope" "$with_cdn" || return 1
+  for svc in "${services[@]}" "$CDN_SERVICE"; do
+    [[ $svc != "$CDN_SERVICE" || $with_cdn == 1 ]] || continue
+    was_active[$svc]=no unit_enabled[$svc]=no
+    systemctl is-active --quiet "$svc" && was_active[$svc]=yes
+    systemctl is-enabled --quiet "$svc" && unit_enabled[$svc]=yes
+  done
   if ((with_cdn)); then
-    systemctl is-active --quiet "$CDN_SERVICE" && cdn_was_active=1
-    backup_configs cdn || return 1
+    [[ ${was_active[$CDN_SERVICE]} == yes ]] && cdn_was_active=1
     write_cdn_config || cdn_write_rc=$?
     if ((cdn_write_rc)); then
       if ((cdn_write_rc == 2)); then rollback_apply cdn 1 "$cdn_was_active"; else load_state; fi
       return 1
     fi
-  else
-    backup_configs || return 1
   fi
-  if [[ $scope != cdn ]]; then
-    if [[ $HY_ENABLED == yes ]]; then write_hy_config || ok=0; fi
-    if sb_needed; then write_sb_config || ok=0; fi
-  fi
-  ((ok)) || { rollback_apply "$scope" "$with_cdn" "$cdn_was_active"; return 1; }
+  if [[ -n $installing ]]; then prepare_direct_install "$scope" "$installing" || ok=0; fi
+  if ((ok)) && [[ $scope == hy || $scope == both ]]; then write_hy_config || ok=0; fi
+  if ((ok)) && [[ $scope == sb || $scope == both ]] && sb_needed; then write_sb_config || ok=0; fi
 
-  if [[ $scope == both ]]; then
-    if ! sb_needed; then
-      systemctl disable --now "$SB_SERVICE" >/dev/null 2>&1 || true
-      rm -f "$SB_CONF"
-      [[ $HY_ENABLED == yes ]] && { restart_and_verify_hy || ok=0; }
-    elif [[ $(hy_effective_listen_https) == :* ]]; then
-      restart_and_verify_sb || ok=0
-      ((ok)) && [[ $HY_ENABLED == yes ]] && { restart_and_verify_hy || ok=0; }
-    else
-      [[ $HY_ENABLED == yes ]] && { restart_and_verify_hy || ok=0; }
-      ((ok)) && { restart_and_verify_sb || ok=0; }
-    fi
-  elif [[ $scope == hy ]]; then
-    restart_and_verify_hy || ok=0
-  elif [[ $scope == sb ]]; then
-    if sb_needed; then
-      restart_and_verify_sb || ok=0
-    else
-      systemctl disable --now "$SB_SERVICE" >/dev/null 2>&1 || true
-      rm -f "$SB_CONF"
-    fi
+  # The UDP receive limit must be in place before the new socket is opened.
+  if ((ok)) && [[ $installing == hy || $installing == both ]]; then
+    tune_hy_sysctl || warn "$(t sysctl_fail)"
   fi
-
+  for svc in "${services[@]}"; do
+    ((ok)) || break
+    # An unrelated edit must not re-enable a service disabled by the operator.
+    mode=preserve
+    if [[ $installing == both || ($svc == "$HY_SERVICE" && $installing == hy) ||
+          ($svc == "$SB_SERVICE" && ($installing == vl || $installing == ss || $installing == bridge ||
+           ! -f $BACKUP_DIR/sb-config.json.$LAST_BACKUP_TS)) ]]; then
+      mode=enable
+    elif [[ ${was_active[$svc]} == no ]]; then
+      if [[ $svc == "$HY_SERVICE" ]]; then continue; fi
+      if sb_needed; then sync_sb_systemd_dropin && systemctl daemon-reload || ok=0; continue; fi
+    fi
+    touched[$svc]=1
+    if [[ $svc == "$HY_SERVICE" ]]; then
+      restart_and_verify_hy "$mode" || ok=0
+    elif sb_needed; then
+      restart_and_verify_sb "$mode" || ok=0
+    else
+      systemctl disable --now "$SB_SERVICE" && rm -f "$SB_CONF" || ok=0
+    fi
+  done
   if ((ok && with_cdn)); then
     restart_and_verify_cdn && systemctl enable "$CDN_SERVICE" >/dev/null 2>&1 || ok=0
   fi
@@ -3570,12 +3675,19 @@ apply_changes() {
     err "$(t cdn_auto_check_failed)"
     ok=0
   fi
+  if ((ok)) && [[ -n $installing && $installing != bridge ]]; then install_shortcut || ok=0; fi
   if ((ok)) && save_state; then
     ((fw_hint)) && warn_firewall
     ((quiet_share)) || show_share
     return 0
   fi
   rollback_apply "$scope" "$with_cdn" "$cdn_was_active"
+}
+
+finish_direct_install() {
+  apply_changes "$1" --install "$2" --firewall --quiet-share || return 1
+  show_share
+  info "$(t install_done)"
 }
 
 # ---------------------------------------------------------------------------
@@ -3663,7 +3775,7 @@ install_shortcut() {
   [[ $src == "$SHORTCUT" ]] && return 0
   tmp=$(mktemp "$SHORTCUT.XXXXXX") || { warn "$(t shortcut_skip)"; return 1; }
   if [[ -f $src ]] && grep -q '^# nodectl\.sh -' "$src"; then
-    cp "$src" "$tmp"
+    cp "$src" "$tmp" || { rm -f "$tmp"; return 1; }
   elif ! fetch_script "$tmp" >/dev/null; then
     rm -f "$tmp"; warn "$(t shortcut_skip)"; return 1
   fi
@@ -3689,21 +3801,13 @@ remove_legacy_hy2_shortcut() {
 adopt_installation() {
   local vs from from_hy2=0
   vs=$(version_state)
-  if [[ $vs == legacy ]]; then
-    # Even for legacy (<1.3.1), if invoked via upgrade path clean up old hy2 shortcut once
-    if [[ -f $LEGACY_HY_STATE && -e $LEGACY_HY2_SHORTCUT ]]; then
-      sync_shortcut
-      remove_legacy_hy2_shortcut
-    fi
-    return 0
-  fi
   [[ $vs == current ]] || return 0
 
   [[ -f $LEGACY_HY_STATE && ! -f $STATE_FILE ]] && from_hy2=1
   from=$(detect_installed_version)
 
   if ((!from_hy2)) && [[ $from == "$SCRIPT_VERSION" ]]; then
-    sync_shortcut
+    sync_shortcut || return 1
     [[ -e $LEGACY_HY2_SHORTCUT ]] && remove_legacy_hy2_shortcut
     # If self_update handed over NODECTL_UPGRADED_FROM, display changelog once
     if [[ -n ${NODECTL_UPGRADED_FROM:-} ]] && ((!UPGRADED_NOTICE_SHOWN)); then
@@ -3714,10 +3818,13 @@ adopt_installation() {
     return 0
   fi
 
-  migrate_legacy_bbr
-  save_state
-  [[ -f $LEGACY_HY_STATE ]] && rm -f "$LEGACY_HY_STATE"
-  sync_shortcut
+  if ! save_state || ! cmp -s "$STATE_FILE" <(render_state) || ! sync_shortcut; then
+    if ((from_hy2)); then rm -f "$STATE_FILE"; fi
+    err "$(t migration_failed)"
+    return 1
+  fi
+  migrate_legacy_bbr || return 1
+  if [[ -f $LEGACY_HY_STATE ]]; then rm -f "$LEGACY_HY_STATE" || return 1; fi
   remove_legacy_hy2_shortcut
 
   MIGRATED_FROM=$from
@@ -3729,6 +3836,7 @@ adopt_installation() {
   fi
   show_changelog "$from"
   [[ $CMD == menu ]] && pause
+  return 0
 }
 
 check_remote_version() {
@@ -3776,7 +3884,7 @@ require_manageable() {
 do_install_both() {
   require_manageable || return 1
   check_os
-  load_state
+  load_state || return 1
   if hy_installed && ! confirm "$(t already_installed_hy)" n; then info "$(t aborted)"; return 0; fi
   if vl_installed && ! confirm "$(t already_installed_vl)" n; then info "$(t aborted)"; return 0; fi
 
@@ -3798,12 +3906,12 @@ do_install_both() {
 
   HY_ENABLED=yes
   VL_ENABLED=yes
-  if [[ $OUT_ENABLED == yes ]]; then ensure_socks_port; fi
+  if [[ $OUT_ENABLED == yes ]]; then ensure_socks_port || die "$(t no_free_port SOCKS5)"; fi
   if [[ -n $OPT_VL_MASQ || -n $OPT_SNI ]]; then
     collect_vl_masq yes
   else
     VL_MASQ_MODE=hy2
-    ensure_local_port
+    ensure_local_port || die "$(t no_free_port HTTPS)"
   fi
   collect_uuid keep
   collect_fp
@@ -3813,44 +3921,17 @@ do_install_both() {
   print_install_summary both
   confirm "$(t proceed)" y || { load_state; info "$(t aborted)"; return 0; }
 
-  install_hy_core
-  install_sb_core
-  if [[ -z $VL_PRIVATE_KEY || -z $VL_PUBLIC_KEY ]]; then
-    gen_reality_keypair || die "$(t sb_core_failed)"
-  fi
-  [[ -n $VL_SHORT_ID ]] || VL_SHORT_ID=$(gen_short_id)
-
-  prepare_hy_dirs
-  prepare_sb_dirs
-  tune_hy_sysctl
-  info "$(t writing_config)"
-  write_hy_config
-  write_sb_config || return 1
-  warn_firewall
-  save_state
-  install_shortcut
-
-  local ok=1
-  if [[ $(hy_effective_listen_https) == :* ]]; then
-    restart_and_verify_sb || ok=0
-    ((ok)) && { restart_and_verify_hy || ok=0; }
-  else
-    restart_and_verify_hy || ok=0
-    ((ok)) && { restart_and_verify_sb || ok=0; }
-  fi
-  if ((ok)); then
-    show_share
-    info "$(t install_done)"
-    return 0
-  fi
-  return 1
+  finish_direct_install both both
 }
 
 do_install_hy() {
   require_manageable || return 1
   check_os
-  load_state
-  local prev_vl=$VL_ENABLED adopt_vl=0
+  load_state || return 1
+  local prev_vl=$VL_ENABLED adopt_vl=0 old_handshake old_sni old_bridge=""
+  old_handshake=$(vl_effective_handshake)
+  old_sni=$(vl_effective_sni)
+  if [[ $HY_ENABLED == yes && $OUT_ENABLED == yes ]]; then old_bridge=$HY_SOCKS_PORT; fi
   if hy_installed && ! confirm "$(t already_installed_hy)" n; then info "$(t aborted)"; return 0; fi
 
   install_deps
@@ -3864,7 +3945,7 @@ do_install_hy() {
   collect_bandwidth
 
   HY_ENABLED=yes
-  [[ $OUT_ENABLED == yes ]] && ensure_socks_port
+  if [[ $OUT_ENABLED == yes ]]; then ensure_socks_port || die "$(t no_free_port SOCKS5)"; fi
   if [[ $prev_vl == yes ]] && vl_installed; then
     if [[ $VL_MASQ_MODE != hy2 ]]; then
       if [[ ${OPT_VL_MASQ,,} == hy2 ]]; then
@@ -3874,71 +3955,30 @@ do_install_hy() {
       fi
       if ((adopt_vl)); then
         VL_MASQ_MODE=hy2
-        ensure_local_port
+        ensure_local_port || die "$(t no_free_port HTTPS)"
       fi
     else
-      ensure_local_port
+      ensure_local_port || die "$(t no_free_port HTTPS)"
     fi
   fi
 
   print_install_summary hy2
   confirm "$(t proceed)" y || { load_state; info "$(t aborted)"; return 0; }
 
-  local needs_sb=0 had_hy_config=0
-  [[ -f $HY_CONF ]] && had_hy_config=1
-  if sb_needed; then
-    needs_sb=1
-    backup_configs || return 1
-    install_sb_core
-    prepare_sb_dirs
+  local scope=hy
+  if [[ ($OUT_ENABLED == yes && $old_bridge != "$HY_SOCKS_PORT") ||
+        ($VL_ENABLED == yes && ($old_handshake != "$(vl_effective_handshake)" || $old_sni != "$(vl_effective_sni)" || $adopt_vl == 1)) ]]; then
+    scope=both
   fi
-  install_hy_core
-  prepare_hy_dirs
-  tune_hy_sysctl
-  info "$(t writing_config)"
-  write_hy_config || return 1
-  if ((needs_sb)); then
-    if ! write_sb_config; then
-      if ((!had_hy_config)); then rm -f "$HY_CONF"; fi
-      restore_backup "$LAST_BACKUP_TS"
-      warn "$(t backup_restored)"
-      return 1
-    fi
-  fi
-  warn_firewall
-  save_state
-  install_shortcut
-
-  local ok=1
-  if ((needs_sb)); then
-    if [[ $(hy_effective_listen_https) == :* ]]; then
-      restart_and_verify_sb || ok=0
-      ((ok)) && { restart_and_verify_hy || ok=0; }
-    else
-      restart_and_verify_hy || ok=0
-      ((ok)) && { restart_and_verify_sb || ok=0; }
-    fi
-    if ((!ok)); then
-      if ((!had_hy_config)); then
-        systemctl disable --now "$HY_SERVICE" >/dev/null 2>&1 || true
-        rm -f "$HY_CONF"
-      fi
-      restore_backup "$LAST_BACKUP_TS"
-      warn "$(t backup_restored)"
-      return 1
-    fi
-  else
-    restart_and_verify_hy || return 1
-  fi
-  show_share
-  info "$(t install_done)"
+  finish_direct_install "$scope" hy
 }
 
 do_install_vl() {
   require_manageable || return 1
   check_os
-  load_state
-  local prev_hy=$HY_ENABLED
+  load_state || return 1
+  local prev_hy=$HY_ENABLED old_https
+  old_https=$(hy_effective_listen_https)
   if vl_installed && ! confirm "$(t already_installed_vl)" n; then info "$(t aborted)"; return 0; fi
 
   install_deps
@@ -3957,54 +3997,15 @@ do_install_vl() {
   print_install_summary vless
   confirm "$(t proceed)" y || { load_state; info "$(t aborted)"; return 0; }
 
-  [[ $prev_hy == yes ]] && backup_configs
-  install_sb_core
-  if [[ -z $VL_PRIVATE_KEY || -z $VL_PUBLIC_KEY ]]; then
-    gen_reality_keypair || die "$(t sb_core_failed)"
-  fi
-  [[ -n $VL_SHORT_ID ]] || VL_SHORT_ID=$(gen_short_id)
-  prepare_sb_dirs
-
-  info "$(t writing_config)"
-  if [[ $prev_hy == yes ]] && hy_installed; then
-    write_hy_config
-  fi
-  if ! write_sb_config; then
-    [[ $prev_hy == yes ]] && { restore_backup "$LAST_BACKUP_TS"; warn "$(t backup_restored)"; }
-    return 1
-  fi
-  warn_firewall
-  save_state
-  install_shortcut
-
-  local ok=1
-  if [[ $prev_hy == yes ]] && hy_installed; then
-    if [[ $(hy_effective_listen_https) == :* ]]; then
-      restart_and_verify_sb || ok=0
-      ((ok)) && { restart_and_verify_hy || ok=0; }
-    else
-      restart_and_verify_hy || ok=0
-      ((ok)) && { restart_and_verify_sb || ok=0; }
-    fi
-    if ((!ok)); then
-      restore_backup "$LAST_BACKUP_TS"
-      warn "$(t backup_restored)"
-      return 1
-    fi
-    if [[ $(hy_effective_listen_https) == 127.0.0.1:* ]]; then
-      info "$(t tcpmasq_loopback "$HY_LOCAL_PORT" "$VL_PORT")"
-    fi
-  else
-    restart_and_verify_sb || return 1
-  fi
-  show_share
-  info "$(t install_done)"
+  local scope=sb
+  if [[ $prev_hy == yes ]] && hy_installed && [[ $(hy_effective_listen_https) != "$old_https" ]]; then scope=both; fi
+  finish_direct_install "$scope" vl
 }
 
 do_install_ss() {
   require_manageable || return 1
   check_os
-  load_state
+  load_state || return 1
   if [[ $OUT_ENABLED == yes ]]; then
     err "$(t ss_conflict_out)"
     return 1
@@ -4022,27 +4023,7 @@ do_install_ss() {
   print_install_summary landing
   confirm "$(t proceed)" y || { load_state; info "$(t aborted)"; return 0; }
 
-  local had_any=0
-  { hy_core_present || sb_core_present; } && had_any=1
-  ((had_any)) && backup_configs
-
-  install_sb_core
-  prepare_sb_dirs
-  info "$(t writing_config)"
-  if ! write_sb_config; then
-    ((had_any)) && { restore_backup "$LAST_BACKUP_TS"; warn "$(t backup_restored)"; }
-    return 1
-  fi
-  warn_firewall
-  save_state
-  install_shortcut
-
-  if ! restart_and_verify_sb; then
-    ((had_any)) && { restore_backup "$LAST_BACKUP_TS"; warn "$(t backup_restored)"; }
-    return 1
-  fi
-  show_share
-  info "$(t install_done)"
+  finish_direct_install sb ss
 }
 
 cdn_egress_label() {
@@ -4063,7 +4044,7 @@ show_cdn_details() {
 do_install_cdn() {
   require_manageable || return 1
   check_os
-  load_state
+  load_state || return 1
   local was_enabled=$CDN_ENABLED previous_mode=$CDN_CERT_MODE requested=${OPT_CDN_CERT_MODE:-${1:-}}
   local confirm_default=y CDN_CERT_SOURCE="" CDN_KEY_SOURCE=""
   local -a apply_opts=(--quiet-share)
@@ -4213,38 +4194,82 @@ do_install_dispatch() {
   esac
 }
 
+cleanup_recovery() {
+  if (($1)); then err "$(t core_recovery "$2")"; else rm -rf "$2"; fi
+}
+
+restore_enablement() {
+  if systemctl is-enabled --quiet "$1"; then
+    if [[ $2 == 0 ]]; then systemctl disable "$1"; fi
+  elif [[ $2 == 1 ]]; then
+    systemctl enable "$1" >/dev/null
+  fi
+}
+
+upgrade_direct_core() {
+  if [[ $1 == hy ]]; then
+    run_hy_installer && prepare_hy_dirs
+  elif [[ -n $2 ]]; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq && apt-get install --only-upgrade -y -qq sing-box >/dev/null && prepare_sb_dirs
+  else
+    run_sb_installer && prepare_sb_dirs
+  fi
+}
+
+# Keep a local copy even if the old package disappears from the apt repository.
+update_direct_core() (
+  local kind=$1 bin=$2 conf=$3 svc=$4 name=$5 work old new package="" active=0 enabled=0 rc=0
+  local fragment="" keep=0
+  [[ -x $bin && -f $conf ]] || return 1
+  work=$(mktemp -d "${bin%/*}/.nodectl-update.XXXXXX") || return 1
+  trap 'cleanup_recovery "$keep" "$work"' EXIT
+  cp -a "$bin" "$work/previous" && cp -a "$conf" "$work/config" || return 1
+  fragment=$(systemctl show -p FragmentPath --value "$svc") || return 1
+  if [[ -f $fragment ]]; then cp -a "$fragment" "$work/unit" || return 1; fi
+  systemctl is-active --quiet "$svc" && active=1
+  systemctl is-enabled --quiet "$svc" && enabled=1
+  old=$("${kind}_version")
+  if [[ $kind == sb ]] && dpkg -s sing-box >/dev/null 2>&1; then
+    package=$(dpkg-query -W -f='${Version}' sing-box) || return 1
+  fi
+  info "$(t "updating_$kind")"
+  keep=1
+  if upgrade_direct_core "$kind" "$package" &&
+    "restart_and_verify_$kind" preserve &&
+    { ((active)) || systemctl stop "$svc"; } &&
+    restore_enablement "$svc" "$enabled"; then
+    new=$("${kind}_version")
+    keep=0
+    info "$(t update_done "$name" "${old:--}" "${new:--}")"
+    return 0
+  fi
+
+  err "$(t "${kind}_core_failed")"
+  if [[ -n $package && $(dpkg-query -W -f='${Version}' sing-box) != "$package" ]]; then
+    apt-get install -y -qq --allow-downgrades "sing-box=$package" || rc=1
+  fi
+  # Atomic replacement works even when the old executable is still running.
+  cp -a "$work/previous" "$work/restore" && mv -f "$work/restore" "$bin" || rc=1
+  cp -a "$work/config" "$conf" || rc=1
+  if [[ -f $work/unit ]]; then cp -a "$work/unit" "$fragment" || rc=1; fi
+  systemctl daemon-reload || rc=1
+  restore_enablement "$svc" "$enabled" || rc=1
+  if ((active)); then "restart_and_verify_$kind" preserve || rc=1
+  else systemctl stop "$svc" || rc=1; fi
+  if ((!rc)); then keep=0; warn "$(t backup_restored)"; fi
+  return 1
+)
+
 do_update_hy() {
-  need_hy_installed || return 1
-  require_manageable || return 1
-  require_direct_service_ports hy || return 1
-  local old new
-  old=$(hy_version)
-  info "$(t updating_hy)"
-  run_hy_installer || { err "$(t hy_core_failed)"; return 1; }
-  new=$(hy_version)
-  info "$(t update_done "Hysteria2" "${old:--}" "${new:--}")"
-  prepare_hy_dirs
-  restart_and_verify_hy
+  need_hy_installed && require_manageable && require_direct_service_ports hy || return 1
+  update_direct_core hy "$HY_BIN" "$HY_CONF" "$HY_SERVICE" Hysteria2
 }
 
 do_update_sb() {
-  need_any_installed || return 1
+  need_any_installed && require_manageable && require_direct_service_ports sb || return 1
   sb_needed || { err "$(t vl_not_installed)"; return 1; }
-  require_manageable || return 1
-  require_direct_service_ports sb || return 1
-  local old new
-  old=$(sb_version)
-  info "$(t updating_sb)"
-  export DEBIAN_FRONTEND=noninteractive
-  if dpkg -s sing-box >/dev/null 2>&1; then
-    { apt-get update -qq && apt-get install --only-upgrade -y -qq sing-box >/dev/null; } || { err "$(t sb_core_failed)"; return 1; }
-  else
-    run_sb_installer || { err "$(t sb_core_failed)"; return 1; }
-  fi
-  new=$(sb_version)
-  info "$(t update_done "sing-box" "${old:--}" "${new:--}")"
-  prepare_sb_dirs
-  restart_and_verify_sb
+  update_direct_core sb "$(sb_bin)" "$SB_CONF" "$SB_SERVICE" sing-box
 }
 
 do_update_cdn() (
@@ -4327,79 +4352,66 @@ finalize_full_cleanup() {
 }
 
 do_uninstall_hy() {
-  load_state
+  load_state || return 1
   if [[ ! -x $HY_BIN && ! -d $HY_DIR ]]; then err "$(t hy_not_installed)"; return 1; fi
   confirm "$(t uninstall_hy_confirm)" n || { info "$(t aborted)"; return 0; }
 
+  local change_sb=0
   # If VLESS remains and is reusing HY2's local masquerade, migrate VLESS to external SNI first
   if vl_installed && [[ $VL_MASQ_MODE == hy2 ]]; then
     warn "$(t hy_uninst_vl_dep)"
     collect_sni
     VL_MASQ_MODE=external
     collect_vl_addr
-    HY_ENABLED=no
-    sync_sb_systemd_dropin
-    write_sb_config || { HY_ENABLED=yes; VL_MASQ_MODE=hy2; return 1; }
-    restart_and_verify_sb || { HY_ENABLED=yes; VL_MASQ_MODE=hy2; return 1; }
+    change_sb=1
   fi
 
   local old_ports="UDP $HY_PORT, TCP 80"
-  [[ $HY_TCP_MASQ == yes ]] && old_ports+=", TCP $HY_PORT"
-  remove_hy_files
-  if ufw_active; then warn "$(t fw_ufw_uninstall "$old_ports")"; fi
-
+  [[ $(hy_effective_listen_https) == :* ]] && old_ports+=", TCP $HY_PORT"
   HY_ENABLED=no
   HY_DOMAIN="" HY_EMAIL="" HY_PASSWORD="" HY_MASQ_URL="" HY_NAME=""
-  sync_sb_systemd_dropin
-  systemctl daemon-reload
-  if sb_needed; then
-    write_sb_config && restart_and_verify_sb >/dev/null 2>&1 || true
-  elif [[ $OUT_ENABLED == yes && -f $SB_CONF ]]; then
-    remove_sb_files
+  if sb_needed && { ((change_sb)) || [[ $OUT_ENABLED == yes ]]; }; then
+    apply_changes sb --quiet-share || return 1
+  else
+    save_state || return 1
   fi
-  save_state || return 1
+  remove_hy_files
+  if ! sb_needed && [[ $OUT_ENABLED == yes && -f $SB_CONF ]]; then remove_sb_files; fi
+  systemctl daemon-reload
+  if ufw_active; then warn "$(t fw_ufw_uninstall "$old_ports")"; fi
   info "$(t uninstall_hy_done)"
   any_installed && show_share
   return 0
 }
 
 do_uninstall_vl() {
-  load_state
+  load_state || return 1
   if ! vl_installed && [[ $VL_ENABLED != yes ]]; then err "$(t vl_not_installed)"; return 1; fi
   confirm "$(t uninstall_vl_confirm)" n || { info "$(t aborted)"; return 0; }
 
-  local old_port=$VL_PORT
+  local old_port=$VL_PORT old_https scope=sb
+  old_https=$(hy_effective_listen_https)
   VL_ENABLED=no
   VL_UUID="" VL_PRIVATE_KEY="" VL_PUBLIC_KEY="" VL_SHORT_ID="" VL_SNI="" VL_NAME=""
 
-  if sb_needed; then
-    if systemctl is-active --quiet "$SB_SERVICE"; then
-      apply_changes sb --quiet-share || return 1
-    else
-      write_sb_config || return 1
-    fi
+  if hy_installed && [[ $old_https != "$(hy_effective_listen_https)" ]] &&
+    require_direct_service_ports hy 2>/dev/null; then scope=both; fi
+  if ! hy_installed && ! ss_installed && [[ $CDN_ENABLED != yes ]]; then OUT_ENABLED=no; fi
+  if [[ $scope == both ]] || sb_needed; then
+    apply_changes "$scope" --quiet-share || return 1
   else
-    remove_sb_files
+    save_state || return 1
   fi
+  if ! sb_needed; then remove_sb_files; fi
   if ufw_active; then warn "$(t fw_ufw_uninstall "TCP $old_port")"; fi
   systemctl daemon-reload
-
-  if hy_installed || ss_installed || [[ $CDN_ENABLED == yes ]]; then
-    if hy_installed && systemctl is-active --quiet "$HY_SERVICE" && [[ $HY_TCP_MASQ == yes && -z $(port_users_except t "$HY_PORT" '"hysteria"') ]]; then
-      write_hy_config
-      restart_and_verify_hy >/dev/null 2>&1 || true
-    fi
-    save_state || return 1
-    info "$(t uninstall_vl_done)"
-    show_share
-    return 0
-  fi
-  OUT_ENABLED=no
-  save_state && info "$(t uninstall_vl_done)"
+  info "$(t uninstall_vl_done)"
+  any_installed && show_share
+  return 0
 }
 
 do_uninstall_ss() {
-  load_state
+  load_state || return 1
   if ! ss_installed && [[ $SS_ENABLED != yes ]]; then err "$(t ss_not_installed)"; return 1; fi
   confirm "$(t uninstall_ss_confirm)" n || { info "$(t aborted)"; return 0; }
 
@@ -4408,30 +4420,22 @@ do_uninstall_ss() {
   SS_PORT=0 SS_PASSWORD="" SS_NAME=""
 
   if sb_needed; then
-    if systemctl is-active --quiet "$SB_SERVICE"; then
-      apply_changes sb --quiet-share || return 1
-    else
-      write_sb_config || return 1
-    fi
+    apply_changes sb --quiet-share || return 1
   else
+    save_state || return 1
     remove_sb_files
   fi
   if ufw_active && ((old_port > 0)); then
     warn "$(t fw_ufw_uninstall "TCP $old_port, UDP $old_port")"
   fi
   systemctl daemon-reload
-
-  if hy_installed || vl_installed || [[ $CDN_ENABLED == yes ]]; then
-    save_state || return 1
-    info "$(t uninstall_ss_done)"
-    show_share
-    return 0
-  fi
-  save_state && info "$(t uninstall_ss_done)"
+  info "$(t uninstall_ss_done)"
+  any_installed && show_share
+  return 0
 }
 
 do_uninstall_cdn() {
-  load_state
+  load_state || return 1
   if [[ $CDN_ENABLED != yes && ! -e $CDN_UNIT && ! -x $CDN_BIN && ! -d $CDN_ACME_DIR ]]; then
     err "$(t cdn_missing)"
     return 1
@@ -4443,7 +4447,7 @@ do_uninstall_cdn() {
 }
 
 do_uninstall_all() {
-  load_state
+  load_state || return 1
   if [[ ! -f $STATE_FILE && ! -f $SHORTCUT && ! -x $HY_BIN && ! -d $HY_DIR && -z $(sb_bin) && ! -d $SB_DIR && ! -e $CDN_UNIT && ! -x $CDN_BIN && ! -d $CDN_ACME_DIR ]]; then
     err "$(t not_installed)"
     return 1
@@ -4493,7 +4497,7 @@ do_outbound_status() {
     printf '  %-18s: 127.0.0.1:%s (SOCKS5 -> sing-box)\n' "$(t out_lbl_bridge)" "$HY_SOCKS_PORT"
   fi
   echo
-  check_landing_reachability "$OUT_SERVER" "$OUT_PORT" || true
+  check_landing_reachability "$OUT_SERVER" "$OUT_PORT"
 }
 
 apply_outbound_changes() {
@@ -4504,6 +4508,7 @@ apply_outbound_changes() {
     return $?
   fi
   if [[ $1 == yes ]]; then args+=(--cdn); fi
+  if hy_installed && [[ $OUT_ENABLED == yes ]]; then args+=(--install bridge); fi
   if hy_installed; then scope=both; fi
   apply_changes "$scope" "${args[@]}"
 }
@@ -4537,9 +4542,7 @@ do_outbound_set() {
     info "$(t cdn_out_changed)"
   fi
   if hy_installed; then
-    ensure_socks_port
-    install_sb_core
-    prepare_sb_dirs
+    ensure_socks_port || die "$(t no_free_port SOCKS5)"
   fi
 
   if apply_outbound_changes "$with_cdn"; then
@@ -4675,15 +4678,18 @@ show_share() {
 
 show_status() {
   need_any_installed || return 1
-  if hy_installed; then
+  local rc=0
+  if [[ $HY_ENABLED == yes ]]; then
     title "Hysteria2"
     systemctl status "$HY_SERVICE" --no-pager -l 2>/dev/null | head -n 10
+    if ! hy_core_present || ! service_ready "$HY_SERVICE"; then warn "$(t not_ready "$HY_SERVICE")"; rc=1; fi
   fi
-  if sb_needed && sb_core_present; then
+  if sb_needed; then
     title "sing-box"
     systemctl status "$SB_SERVICE" --no-pager -l 2>/dev/null | head -n 10
+    if ! sb_core_present || ! service_ready "$SB_SERVICE"; then warn "$(t not_ready "$SB_SERVICE")"; rc=1; fi
   fi
-  if cdn_installed; then show_cdn_status; fi
+  if [[ $CDN_ENABLED == yes ]]; then show_cdn_status || rc=1; fi
   title "$(t listening)"
   if hy_installed && require_direct_service_ports hy 2>/dev/null; then
     ss -H -ulnp "sport = :$HY_PORT" 2>/dev/null
@@ -4711,6 +4717,7 @@ show_status() {
   echo
   printf '%s: %s\n' "$(t lbl_outbound)" "$(out_hub_label)"
   printf '%s\n' "$(t bbr_cur "$(bbr_cc)" "$(bbr_qdisc)")"
+  return "$rc"
 }
 
 show_cdn_status() {
@@ -4718,7 +4725,7 @@ show_cdn_status() {
   title "$(t cdn_label)"
   systemctl status "$CDN_SERVICE" --no-pager -l 2>/dev/null | head -n 10
   show_cdn_details
-  if ! cdn_listener_ready; then warn "$(t cdn_start_failed "$CDN_PORT")"; fi
+  if ! cdn_listener_ready; then warn "$(t cdn_start_failed "$CDN_PORT")"; return 1; fi
 }
 
 show_hy_logs() {
@@ -4764,14 +4771,42 @@ show_cert_info() {
   fi
 }
 
-reissue_cert() {
-  need_hy_installed || return 1
+reissue_cert() (
+  need_hy_installed && require_direct_service_ports hy || return 1
   confirm "$(t reissue_confirm)" n || return 0
-  systemctl stop "$HY_SERVICE"
-  find "$HY_ACME_DIR" -mindepth 3 -maxdepth 3 -type d -path '*/certificates/*' -name "$HY_DOMAIN" \
-    -exec rm -rf {} + 2>/dev/null
-  restart_and_verify_hy
-}
+  local work dir active=0 keep=0 rc=0
+  local -a dirs=()
+  valid_domain "$HY_DOMAIN" || return 1
+  mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR" || return 1
+  work=$(mktemp -d "$BACKUP_DIR/.cert.XXXXXX") || return 1
+  trap 'cleanup_recovery "$keep" "$work"' EXIT
+  systemctl is-active --quiet "$HY_SERVICE" && active=1
+  systemctl stop "$HY_SERVICE" || return 1
+  keep=1
+  # Keep the original issuer paths so every removed directory can be restored.
+  shopt -s nullglob
+  for dir in "$HY_ACME_DIR"/certificates/*/"$HY_DOMAIN"; do
+    [[ -d $dir ]] || continue
+    if ! mv "$dir" "$work/${#dirs[@]}"; then rc=1; break; fi
+    dirs+=("$dir")
+  done
+  if ((!rc)) && restart_and_verify_hy preserve; then
+    keep=0
+    if ((!active)); then systemctl stop "$HY_SERVICE" || return 1; fi
+    return 0
+  fi
+  systemctl stop "$HY_SERVICE" || return 1
+  local i
+  rc=0
+  for i in "${!dirs[@]}"; do
+    dir=${dirs[i]}
+    if [[ -e $dir ]]; then mv "$dir" "$work/failed-$i" || { rc=1; continue; }; fi
+    mv "$work/$i" "$dir" || rc=1
+  done
+  if ((active)); then restart_and_verify_hy preserve || rc=1; fi
+  if ((!rc)); then keep=0; warn "$(t backup_restored)"; fi
+  return 1
+)
 
 show_keys_info() {
   need_vl_installed || return 1
@@ -4800,12 +4835,13 @@ reset_reality_keys() {
 modify_hy_password() { collect_password new; apply_changes hy; }
 
 modify_hy_port() {
-  local old_port=$HY_PORT old_tcp=$HY_TCP_MASQ scope=hy
+  local old_port=$HY_PORT old_tcp=$HY_TCP_MASQ scope=hy old_handshake
+  old_handshake=$(vl_effective_handshake)
   collect_hy_port modify
   if [[ $HY_PORT == "$old_port" && $HY_TCP_MASQ == "$old_tcp" ]]; then
     info "$(t no_change)"; return 0
   fi
-  vl_installed && scope=both
+  if vl_installed && [[ $(vl_effective_handshake) != "$old_handshake" ]]; then scope=both; fi
   if apply_changes "$scope" --firewall; then
     if [[ $(hy_effective_listen_https) == 127.0.0.1:* ]]; then
       info "$(t tcpmasq_loopback "$HY_LOCAL_PORT" "$VL_PORT")"
@@ -4836,22 +4872,26 @@ modify_hy_name() {
   local old=$HY_NAME
   ask HY_NAME "$(t ask_hy_name)" "$HY_NAME"
   HY_NAME=${HY_NAME:-$old}
-  save_state; info "$(t saved)"; show_share
+  save_state || return 1; info "$(t saved)"; show_share
 }
 
 toggle_hy_tcp_masq() {
   if [[ $VL_ENABLED == yes && $VL_PORT == "$HY_PORT" ]]; then
-    info "$(t tcpmasq_loopback "$HY_LOCAL_PORT" "$VL_PORT")"
+    if [[ $VL_MASQ_MODE == hy2 ]]; then
+      info "$(t tcpmasq_loopback "$HY_LOCAL_PORT" "$VL_PORT")"
+    else
+      info "$(t tcpmasq_now "$(t off)")"
+    fi
     return 0
   fi
   local users scope=hy
   [[ $VL_ENABLED == yes && $VL_MASQ_MODE == hy2 ]] && scope=both
   if [[ $HY_TCP_MASQ == yes ]]; then
     HY_TCP_MASQ=no
-    [[ $VL_ENABLED == yes && $VL_MASQ_MODE == hy2 ]] && ensure_local_port
+    if [[ $VL_ENABLED == yes && $VL_MASQ_MODE == hy2 ]]; then ensure_local_port || die "$(t no_free_port HTTPS)"; fi
     apply_changes "$scope" && info "$(t tcpmasq_now "$(on_off "$HY_TCP_MASQ")")"
   else
-    users=$(port_users_except t "$HY_PORT" '"hysteria"')
+    users=$(direct_port_users t "$HY_PORT" hy)
     if [[ -n $users ]]; then err "$(t port_busy "$HY_PORT" tcp)"; echo "$users"; return 1; fi
     HY_TCP_MASQ=yes
     apply_changes "$scope" --firewall && info "$(t tcpmasq_now "$(on_off "$HY_TCP_MASQ")")"
@@ -4867,18 +4907,20 @@ modify_hy_bw() {
 modify_vl_uuid() { collect_uuid new; apply_changes vl; }
 
 modify_vl_port() {
-  local old_port=$VL_PORT scope=vl
+  local old_port=$VL_PORT scope=vl old_https
+  old_https=$(hy_effective_listen_https)
   collect_vl_port modify
   if [[ $VL_PORT == "$old_port" ]]; then info "$(t no_change)"; return 0; fi
-  hy_installed && scope=both
+  if hy_installed && [[ $(hy_effective_listen_https) != "$old_https" ]]; then scope=both; fi
   apply_changes "$scope" --firewall
 }
 
 modify_vl_masq() {
-  local old_mode=$VL_MASQ_MODE old_sni=$VL_SNI scope=vl
+  local old_mode=$VL_MASQ_MODE old_sni=$VL_SNI scope=vl old_https
+  old_https=$(hy_effective_listen_https)
   if hy_installed; then
     collect_vl_masq yes
-    scope=both
+    if [[ $(hy_effective_listen_https) != "$old_https" ]]; then scope=both; fi
   else
     collect_sni
   fi
@@ -4893,7 +4935,7 @@ modify_vl_fp() {
   local old=$VL_FP
   collect_fp
   if [[ $VL_FP == "$old" ]]; then info "$(t no_change)"; return 0; fi
-  save_state; info "$(t saved)"; show_share
+  save_state || return 1; info "$(t saved)"; show_share
 }
 
 modify_vl_addr() {
@@ -4937,14 +4979,14 @@ modify_vl_addr() {
       err "$(t bad_addr)"
     done
   fi
-  save_state; info "$(t saved)"; show_share
+  save_state || return 1; info "$(t saved)"; show_share
 }
 
 modify_vl_name() {
   local old=$VL_NAME
   ask VL_NAME "$(t ask_vl_name)" "$VL_NAME"
   VL_NAME=${VL_NAME:-$old}
-  save_state; info "$(t saved)"; show_share
+  save_state || return 1; info "$(t saved)"; show_share
 }
 
 modify_ss_password() { collect_ss_password new; apply_changes sb; }
@@ -4992,14 +5034,14 @@ modify_ss_addr() {
       err "$(t bad_addr)"
     done
   fi
-  save_state; info "$(t saved)"; show_share
+  save_state || return 1; info "$(t saved)"; show_share
 }
 
 modify_ss_name() {
   local old=$SS_NAME
   ask SS_NAME "$(t ask_ss_name)" "$SS_NAME"
   SS_NAME=${SS_NAME:-$old}
-  save_state; info "$(t saved)"; show_share
+  save_state || return 1; info "$(t saved)"; show_share
 }
 
 hy_service_stop() {
@@ -5032,7 +5074,7 @@ read_choice() {
 proto_status_line() {
   local name=$1 enabled=$2 svc=$3 ver=$4 extra=$5 st
   if [[ $enabled == yes ]]; then
-    if systemctl is-active --quiet "$svc"; then
+    if service_ready "$svc"; then
       st="\033[32m● $(t st_running)\033[0m"
     else
       st="\033[31m● $(t st_stopped)\033[0m"
@@ -5107,7 +5149,7 @@ menu_render() {
 menu_loop() {
   local builder=$1 heading=${2:-} c idx
   while :; do
-    load_state
+    load_state || return 1
     "$builder" || return 0
     menu_render "${heading:+$(t "$heading")}"
     if ! read_choice c; then [[ -z $heading ]] && exit 0; return 0; fi
@@ -5128,8 +5170,7 @@ menu_loop() {
         modify_* | toggle_hy_tcp_masq | reset_reality_keys | reissue_cert | \
         restart_and_verify_* | hy_service_stop | vl_service_stop)
           if lock_state; then
-            load_state
-            "${MENU_FN[idx]}"
+            load_state && "${MENU_FN[idx]}"
             unlock_state
           fi
           ;;
@@ -5197,11 +5238,8 @@ menu_vl_service() { need_vl_installed || return 1; require_manageable || return 
 build_hy_mgr() {
   hy_installed || return 1
   local tcp_lbl
-  if [[ $VL_ENABLED == yes && $VL_PORT == "$HY_PORT" ]]; then
-    tcp_lbl="127.0.0.1:$HY_LOCAL_PORT"
-  else
-    tcp_lbl=$(on_off "$HY_TCP_MASQ")
-  fi
+  tcp_lbl=$(hy_effective_listen_https)
+  if [[ $tcp_lbl == :* ]]; then tcp_lbl=$(t on); elif [[ -z $tcp_lbl ]]; then tcp_lbl=$(t off); fi
   menu_begin
   menu_section "$(t m_sec_proto)"
   menu_item act modify_hy_pass_wrap "$(t mm_hy_pass)"
@@ -5555,8 +5593,7 @@ main() {
     choose_language
   fi
   lock_state || return 1
-  load_state
-  adopt_installation
+  load_state && adopt_installation || return 1
   if [[ $CMD == menu || $CMD == self-update ]]; then unlock_state; fi
   case $CMD in
     menu) main_menu ;;

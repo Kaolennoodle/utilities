@@ -24,7 +24,7 @@
 
 ## nodectl.sh
 
-[scripts/nodectl.sh](scripts/nodectl.sh) 由原 `hy2.sh` 演进升级而来（当前 v2.3.1），面向 Ubuntu 26.04 LTS，以 root 运行。支持部署 **Hysteria2**、**VLESS + XTLS-Vision + REALITY**、**Cloudflare CDN（VLESS + XHTTP）** 和 **Shadowsocks-2022 落地机**，提供交互菜单、节点分享链接、内核 TCP BBR、服务更新、配置回滚及卸载。
+[scripts/nodectl.sh](scripts/nodectl.sh) 由原 `hy2.sh` 演进升级而来（当前 v2.3.2），面向 Ubuntu 26.04 LTS，以 root 运行。支持部署 **Hysteria2**、**VLESS + XTLS-Vision + REALITY**、**Cloudflare CDN（VLESS + XHTTP）** 和 **Shadowsocks-2022 落地机**，提供交互菜单、节点分享链接、内核 TCP BBR、服务更新、配置回滚及卸载。
 
 - **运行方式与快捷指令**：管道运行时菜单从当前终端读取输入，参数放在 `bash -s --` 之后。安装后自动写入 `/usr/local/bin/nodectl` 快捷指令，之后直接输入 `nodectl` 即可打开管理菜单。
 - **直连节点与落地机部署（无需 Nginx）**：
@@ -103,6 +103,14 @@ sudo nodectl cdn egress shared
 
 `sudo nodectl cdn status` 查看源站服务，`sudo nodectl cdn renew` 手动触发自动模式的续期检查，`sudo nodectl update cdn` 更新 Xray，`sudo nodectl uninstall cdn` 移除 CDN 节点。卸载后可在 Cloudflare 控制台移除对应 DNS 记录和回源规则。
 
+### 状态检查与故障恢复
+
+- `sudo nodectl status` 核对服务主进程和所需的 TCP、UDP 监听。服务停止、配置缺失或监听异常时返回非零退出码。本机监听正常仍需从客户端验证实际连接。
+- `sudo nodectl outbound status` 在配置远端落地时测试 TCP 建连，失败时返回非零退出码。此检查不验证认证、数据转发或 UDP。
+- 安装和修改直连节点时，脚本备份受影响的配置。启动验证或状态写入失败时尝试恢复配置和原有服务启停状态。重新配置已有节点会复用已安装的核心，升级核心请使用 `sudo nodectl update`。
+- 更新 HY2 或 sing-box 前会备份可执行文件和配置。若 APT 无法回退软件包，脚本仍会尝试恢复原可执行文件并提示备份路径。此时请核对软件包版本与实际运行版本。证书重签失败时会尝试恢复旧证书。
+- HY2 安装时将 UDP 收发缓冲区上限至少设为 16 MiB，原有更大的值会保留。复用 HY2 的 VLESS 节点固定使用 HY2 域名，不能同时指定 `--addr`。
+
 ### 版本与从 `hy2.sh` 平滑升级
 
 - **旧版 `hy2.sh` 自动迁移**：已由 `hy2.sh` **v1.3.1 及以后版本**部署的存量服务器，无论运行上方新的 `nodectl.sh` 一键命令、继续运行旧的 [scripts/hy2.sh](scripts/hy2.sh) 一键命令，还是在现有 `hy2` 菜单中触发自更新，都会**自动平滑升级为 `nodectl`**：
@@ -111,7 +119,7 @@ sudo nodectl cdn egress shared
   - 升级后可直接在 `nodectl` 菜单中一键加装 VLESS 节点并与现有 Hysteria2 共用 443 端口及伪装站。
 - **自更新与版本保护**：菜单「更新管理脚本」或 `nodectl self-update`。打开菜单时检查一次新版本（超时 3 秒；设置 `NODECTL_NO_UPDATE_CHECK=1` 可关闭）。过旧版本（`< v1.3.1`）仅允许查看链接与卸载；若服务器由更高版本脚本管理，旧脚本拒绝修改以防配置损坏。
 
-已通过 Bash 语法检查、ShellCheck、安装、续期与回滚场景模拟，以及使用官方 Xray 的本地 HTTP/2 双向传输和 SS-2022 出站测试。公网签发与 Cloudflare 回源需在 VPS 上验证。
+在仓库根目录用 Bash 5 运行 [回归测试](tests/nodectl.sh) `bash tests/nodectl.sh`。测试使用临时目录和模拟服务，无需 root 权限。公网签发、真实服务重启和 Cloudflare 回源需在 VPS 上验证。
 
 ## ssh-manager.sh
 
